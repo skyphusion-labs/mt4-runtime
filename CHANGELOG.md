@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+Optional Expert, startup-file and sidecar hooks. `MT4_EXPERT_SOURCE`
+compiles a mounted Expert with MetaEditor under Wine and trusts only a
+fresh `.ex4` and a 0-error log. Every hook start writes a startup file
+(0600, a new file in `/dev/shm`) whose first lines state the Experts
+switches: off without an Expert, and trading off unless
+`MT4_EXPERT_TRADES=1`. It can also log in (`MT4_PASSWORD_FILE`
+preferred) and attach the Expert to one chart. `MT4_SIDECAR` runs one
+process next to the terminal with `MT4_COMMON_FILES` set; on stop it
+gets SIGTERM and a bounded wait. Bad settings are refused before the
+terminal starts. The terminal and the sidecar share one user and are not
+isolated from each other. Without these variables the container behaves
+as before. Measured under Wine: the startup file's Experts-off lines win
+over a profile saved with trading on; an Expert left on another chart in
+the profile loads under the same switches; and the first start without
+hooks copies the install folder's settings, so it inherits them.
+
 ## 0.1.5
 
 `seccomp/wine.json` replaces `seccomp=unconfined`. The file is Docker's
