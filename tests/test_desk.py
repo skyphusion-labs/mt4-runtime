@@ -104,7 +104,7 @@ def test_cli_common_files(tmp_path, capsys):
 def test_cli_start_ini_is_private(tmp_path, clean_env):
     out = tmp_path / "start.ini"
     out.write_text("old")
-    os.chmod(out, 0o640)
+    os.chmod(out, 0o700)
     clean_env.setenv("MT4_EXPERT", "Mt4RiskBot")
     clean_env.setenv("MT4_SYMBOL", "XAUUSD")
     clean_env.setenv("MT4_PERIOD", "M15")
