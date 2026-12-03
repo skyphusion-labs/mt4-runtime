@@ -55,6 +55,17 @@ def test_cloudflared_pin_is_a_sha256():
     ) in dockerfile
 
 
+def test_novnc_is_pinned_to_a_commit_and_the_viewer_is_installed():
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert "ARG NOVNC_VERSION=v1.6.0" in dockerfile
+    assert "ARG NOVNC_COMMIT=a8dfd6a3ea3c74244f5ebdaa5a7f1023007a7820" in dockerfile
+    assert 'test "$(git -C /tmp/novnc rev-parse HEAD)" = "${NOVNC_COMMIT}"' in dockerfile
+    for package in ("x11vnc", "python3-websockify"):
+        assert package in dockerfile
+    # The node toolchain the distro novnc package pulls in is not wanted.
+    assert "nodejs" not in dockerfile
+
+
 def test_seccomp_profile_allows_what_wine_needs():
     import json
 

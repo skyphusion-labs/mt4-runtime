@@ -26,7 +26,7 @@ before.
 | `MT4_EXPERT`, `MT4_SYMBOL`, `MT4_PERIOD` | Attach that Expert to one chart at start. `MT4_EXPERT` defaults to the source's file name. |
 | `MT4_EXPERT_TRADES` | `1` lets the Expert trade. Anything else leaves Expert trading off. `1` without an Expert stops the container at start. |
 | `MT4_LOGIN`, `MT4_SERVER`, `MT4_PASSWORD_FILE` | Log in at start. All three, or none; without `MT4_LOGIN` no password is read. `MT4_PASSWORD` works too, but then the password is in the container's environment and in `docker inspect`. |
-| `MT4_SIDECAR` | An executable run next to the terminal, with `MT4_COMMON_FILES` set to Terminal Common Files inside the Wine prefix. If either process exits, the container exits. |
+| `MT4_SIDECAR` | One executable, or several joined by `:`, run next to the terminal with `MT4_COMMON_FILES` set to Terminal Common Files inside the Wine prefix. They take no arguments; use a wrapper script for those. If the terminal or any one of them exits, the others get the stop below and the container exits. |
 
 With any of these set, the terminal starts `/portable`, so its data
 folder is the install folder, and it gets a startup file on every start.
@@ -85,9 +85,48 @@ Limits, stated plainly:
 * The Expert initialises only after the terminal is logged in and the
   chart has data. Without a broker login it never answers anything.
 
+## Watching the terminal
+
+`MT4_VNC` puts the display in a browser through noVNC. It is off by
+default.
+
+| `MT4_VNC` | Viewers started |
+| --- | --- |
+| `off` (default) | none |
+| `control` | `127.0.0.1:6080`, mouse and keyboard reach the terminal |
+| `view` | `127.0.0.1:6081`, view only |
+| `both` | both of the above |
+
+Any other value stops the container before Xvfb starts. The page is
+`/` on either port; it connects and scales to the window on open.
+Several people can watch one viewer at once and see the same screen.
+On `control` they also share one mouse and one keyboard.
+
+View only is enforced by x11vnc (`-viewonly`), not by the page: input
+sent to the view port is dropped by the server (measured: a pointer
+move through 5901 left the pointer where it was, the same move through
+5900 moved it).
+
+Both viewers bind `127.0.0.1` only and ask for no password. The container
+publishes no ports, so the only way in from outside is a cloudflared
+route to 6080 or 6081, and whatever guards that route is the only gate.
+Put each route behind its own Cloudflare Access application. A route
+with no Access policy hands the terminal to anyone with the hostname.
+Separate Access apps for 6080 and 6081 let one person drive while
+another only watches. See `examples/cloudflared/config.yml.example`.
+
+Each viewer restarts on its own if x11vnc or websockify exits; it does
+not stop the terminal or the container. Restarts are logged in
+`~/log/vnc.log`. The healthcheck fails while a viewer that was asked for
+is not running.
+
+noVNC is v1.6.0, cloned at build and checked against its commit. It is
+MPL-2.0; its `LICENSE.txt` is in `/opt/novnc`.
+
 ## License
 
 This repository is Apache-2.0. Wine is LGPL-2.1. cloudflared is Apache-2.0.
+x11vnc is GPL-2.0. websockify is LGPL-3.0. noVNC is MPL-2.0.
 MetaTrader 4 is a MetaQuotes program and is not shipped here. See `NOTICE`.
 
 ## Build

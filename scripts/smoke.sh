@@ -5,6 +5,10 @@ command -v wine
 command -v cloudflared
 command -v git
 command -v python3.12
+command -v x11vnc
+command -v websockify
+test -f /opt/novnc/vnc.html
+test -f /opt/novnc/defaults.json
 wine --version
 cloudflared --version
 git --version

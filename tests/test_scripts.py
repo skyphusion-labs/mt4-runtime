@@ -172,7 +172,7 @@ def _run_stop(tmp_path, sidecar_takes, wait):
         _stop_block()
         + f'\nini="{ini}"\n'
         + sidecar
-        + "sidecar_pid=$!\n"
+        + "sidecar_pids=$!\n"
         + "sleep 0.3\nkill -TERM $$\nsleep 30 & wait $!\n"
     )
     proc = subprocess.Popen(["sh", "-c", script], env=env, start_new_session=True)
@@ -246,6 +246,25 @@ def test_a_good_ttl_passes():
     assert _checks({"MT4_STARTUP_FILE_TTL": ""}).returncode == 0
 
 
+def test_every_sidecar_in_a_list_is_checked(tmp_path):
+    good = []
+    for name in ("one", "two"):
+        path = tmp_path / name
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+        good.append(str(path))
+    assert _checks({"MT4_SIDECAR": ":".join(good)}).returncode == 0
+    result = _checks({"MT4_SIDECAR": f"{good[0]}:{tmp_path / 'missing'}"})
+    assert result.returncode == 2
+    assert "missing is not an executable" in result.stderr
+    for bad in (f"{good[0]}::{good[1]}", f":{good[0]}", f"{good[0]}:"):
+        result = _checks({"MT4_SIDECAR": bad})
+        assert result.returncode == 2, bad
+        assert "empty entry" in result.stderr
+    # A glob character is a name, not a pattern.
+    assert _checks({"MT4_SIDECAR": str(tmp_path / "*")}).returncode == 2
+
+
 def test_a_sidecar_that_is_not_executable_refuses_before_the_terminal(tmp_path):
     plain = tmp_path / "sidecar.sh"
     plain.write_text("#!/bin/sh\n")
@@ -297,6 +316,18 @@ while :; do sleep 0.1; done
 """
 
 
+TAIL_QUITTER = """#!/bin/sh
+echo "quitter started" >> "$TAIL_LOG"
+sleep 0.2
+exit 3
+"""
+TAIL_STAYER = """#!/bin/sh
+echo "stayer common $MT4_COMMON_FILES" >> "$TAIL_LOG"
+trap 'echo "stayer got TERM" >> "$TAIL_LOG"; exit 0' TERM
+while :; do sleep 0.1; done
+"""
+
+
 def _run_tail(tmp_path, extra_env):
     text = (ROOT / "entrypoint.sh").read_text()
     tail = text[text.index("# checks-begin") :]
@@ -305,7 +336,8 @@ def _run_tail(tmp_path, extra_env):
     tail = tail.replace("/var/run/mt4", str(run_dir))
     tail = tail.replace("ini=/dev/shm/mt4-start.ini", f'ini="{tmp_path}/start.ini"')
     bin_dir = _stubs(tmp_path)
-    for name, body in (("wine", TAIL_WINE), ("winepath", '#!/bin/sh\necho "Z:$2"\n')):
+    wine_body = extra_env.pop("TAIL_WINE_BODY", TAIL_WINE)
+    for name, body in (("wine", wine_body), ("winepath", '#!/bin/sh\necho "Z:$2"\n')):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
     sidecar = tmp_path / "sidecar"
@@ -363,6 +395,121 @@ def test_a_terminal_that_exits_runs_the_stop(tmp_path):
     assert "terminal exited" in result.stderr
     assert "wineboot --end-session" in calls
     assert calls[-1] == "wineserver -k"
+
+
+def test_several_sidecars_start_and_one_exiting_stops_the_rest(tmp_path):
+    paths = []
+    for name, body in (("stayer", TAIL_STAYER), ("quitter", TAIL_QUITTER)):
+        path = tmp_path / name
+        path.write_text(body)
+        path.chmod(0o755)
+        paths.append(str(path))
+    # The terminal stub must outlive the quitter.
+    wine = TAIL_WINE.replace("sleep 0.5", "sleep 20")
+    result, calls = _run_tail(
+        tmp_path, {"MT4_SIDECAR": ":".join(paths), "TAIL_WINE_BODY": wine}
+    )
+    assert result.returncode == 1, result.stderr
+    assert "sidecar exited" in result.stderr
+    assert "quitter started" in calls
+    assert any(c.startswith("stayer common ") and c.endswith("/Common/Files") for c in calls)
+    assert "stayer got TERM" in calls
+    assert "wineboot --end-session" in calls
+    assert calls[-1] == "wineserver -k"
+    pids = (tmp_path / "run" / "sidecar.pid").read_text().split()
+    assert len(pids) == 2
+
+
+def _vnc_check(value):
+    env = dict(os.environ)
+    env.pop("MT4_VNC", None)
+    if value is not None:
+        env["MT4_VNC"] = value
+    return subprocess.run(
+        ["sh", "-c", "set -eu\n" + _block("vnc-check") + "\nexit 0\n"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("value", [None, "", "off", "control", "view", "both"])
+def test_vnc_modes_pass(value):
+    assert _vnc_check(value).returncode == 0
+
+
+@pytest.mark.parametrize("value", ["on", "1", "Both", "control,view"])
+def test_a_bad_vnc_mode_refuses(value):
+    result = _vnc_check(value)
+    assert result.returncode == 2
+    assert "MT4_VNC" in result.stderr
+
+
+VNC_STUB = """#!/bin/sh
+echo "$(basename "$0") $*" >> "$STUB_LOG"
+sleep 30
+"""
+
+
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("off", []),
+        ("control", ["control"]),
+        ("view", ["view"]),
+        ("both", ["control", "view"]),
+    ],
+)
+def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "vnc-stale.pid").write_text("1\n")
+    block = _block("vnc").replace("/var/run/mt4", str(run_dir))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("x11vnc", "websockify"):
+        (bin_dir / name).write_text(VNC_STUB)
+        (bin_dir / name).chmod(0o755)
+    home = tmp_path / "home"
+    (home / "log").mkdir(parents=True)
+    log = tmp_path / "stub.log"
+    env = dict(os.environ)
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        HOME=str(home),
+        DISPLAY=":99",
+        MT4_VNC=mode,
+        STUB_LOG=str(log),
+    )
+    proc = subprocess.Popen(
+        ["sh", "-c", "set -eu\n" + block + "\nsleep 1\n"],
+        env=env,
+        start_new_session=True,
+    )
+    assert proc.wait(timeout=10) == 0
+    try:
+        os.killpg(proc.pid, 9)
+    except ProcessLookupError:
+        pass
+    pids = sorted(p.name for p in run_dir.glob("vnc-*.pid"))
+    assert pids == [f"vnc-{name}.pid" for name in expected]
+    calls = log.read_text().splitlines() if log.exists() else []
+    vnc = sorted(c for c in calls if c.startswith("x11vnc "))
+    web = sorted(c for c in calls if c.startswith("websockify "))
+    assert len(vnc) == len(expected) and len(web) == len(expected)
+    for call in vnc:
+        assert "-localhost" in call.split()
+        assert "-display :99" in call
+    for call in web:
+        assert call.split()[3].startswith("127.0.0.1:")
+        assert call.split()[4].startswith("127.0.0.1:")
+    if "control" in expected:
+        assert any("-rfbport 5900" in c and "-viewonly" not in c for c in vnc)
+        assert "websockify --web /opt/novnc 127.0.0.1:6080 127.0.0.1:5900" in web
+    if "view" in expected:
+        assert any(c.split()[-1] == "-viewonly" and "-rfbport 5901" in c for c in vnc)
+        assert "websockify --web /opt/novnc 127.0.0.1:6081 127.0.0.1:5901" in web
 
 
 def test_root_hands_over_as_trader(tmp_path):

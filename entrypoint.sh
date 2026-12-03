@@ -23,6 +23,18 @@ fi
 
 mkdir -p "$HOME/log" /var/run/mt4
 
+# vnc-check-begin
+# Checked before anything starts, so a typo does not leave a viewer off
+# that someone expected to use.
+case "${MT4_VNC:-off}" in
+  off | control | view | both) ;;
+  *)
+    echo "MT4_VNC must be off, control, view or both" >&2
+    exit 2
+    ;;
+esac
+# vnc-check-end
+
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp >"$HOME/log/xvfb.log" 2>&1 &
 echo $! >/var/run/mt4/xvfb.pid
 
@@ -45,6 +57,47 @@ fi
 # own the display first.
 openbox >"$HOME/log/openbox.log" 2>&1 &
 echo $! >/var/run/mt4/openbox.pid
+
+# vnc-begin
+# A browser view of the display. x11vnc and websockify both bind loopback
+# only and ask for no password: the only way in from outside is a tunnel
+# route, and whatever guards that route (Cloudflare Access) is the only
+# gate. Each viewer runs in a loop, so a crash brings it back and never
+# takes the terminal down with it. control: 5900, web 6080.
+# view (x11vnc -viewonly): 5901, web 6081.
+rm -f /var/run/mt4/vnc-*.pid
+start_vnc() {
+  (
+    while :; do
+      # $4 is either empty or -viewonly, and must split.
+      # shellcheck disable=SC2086
+      x11vnc -display "$DISPLAY" -localhost -rfbport "$2" -shared -forever \
+        -nopw -quiet $4 >>"$HOME/log/x11vnc-$1.log" 2>&1 &
+      vnc=$!
+      websockify --web /opt/novnc "127.0.0.1:$3" "127.0.0.1:$2" \
+        >>"$HOME/log/novnc-$1.log" 2>&1 &
+      web=$!
+      # Whichever ends first, restart the pair.
+      while kill -0 "$vnc" 2>/dev/null && kill -0 "$web" 2>/dev/null; do
+        sleep 2
+      done
+      kill "$vnc" "$web" 2>/dev/null || true
+      wait "$vnc" "$web" 2>/dev/null || true
+      echo "viewer $1 restarting" >>"$HOME/log/vnc.log"
+      sleep 2
+    done
+  ) &
+  echo $! >"/var/run/mt4/vnc-$1.pid"
+}
+case "${MT4_VNC:-off}" in
+  control) start_vnc control 5900 6080 "" ;;
+  view) start_vnc view 5901 6081 -viewonly ;;
+  both)
+    start_vnc control 5900 6080 ""
+    start_vnc view 5901 6081 -viewonly
+    ;;
+esac
+# vnc-end
 
 if [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
   : >/var/run/mt4/tunnel.requested
@@ -102,9 +155,26 @@ if [ "${#ttl}" -gt 4 ] || [ "$ttl" -lt 10 ] || [ "$ttl" -gt 3600 ]; then
   echo "MT4_STARTUP_FILE_TTL must be 10 to 3600 seconds" >&2
   exit 2
 fi
-if [ -n "${MT4_SIDECAR:-}" ] && { [ ! -f "$MT4_SIDECAR" ] || [ ! -x "$MT4_SIDECAR" ]; }; then
-  echo "MT4_SIDECAR $MT4_SIDECAR is not an executable file" >&2
-  exit 2
+# MT4_SIDECAR is one path or several joined by ':'. Every one must be an
+# executable file; an empty entry (a doubled or leading ':') is refused.
+if [ -n "${MT4_SIDECAR:-}" ]; then
+  case "$MT4_SIDECAR" in
+    :* | *::* | *:)
+      echo "MT4_SIDECAR has an empty entry" >&2
+      exit 2
+      ;;
+  esac
+  set -f
+  old_ifs=$IFS
+  IFS=:
+  for sidecar in $MT4_SIDECAR; do
+    if [ ! -f "$sidecar" ] || [ ! -x "$sidecar" ]; then
+      echo "MT4_SIDECAR $sidecar is not an executable file" >&2
+      exit 2
+    fi
+  done
+  IFS=$old_ifs
+  set +f
 fi
 # checks-end
 
@@ -119,22 +189,29 @@ fi
 # is private to this container unless the IPC namespace is shared
 # (--ipc=host or --ipc=container:).
 ini=/dev/shm/mt4-start.ini
-sidecar_pid=""
+sidecar_pids=""
 # stop-begin
 # docker stop signals only this shell (tini forwards to it), and once this
 # shell exits everything left is SIGKILLed. So pass the stop on and wait:
 # TERM the sidecar, end the Wine session so the terminal gets its shutdown
 # messages and can save, give the sidecar a bounded time to finish, then
 # take the wineserver down. All of it fits Docker's 10 s default.
+any_sidecar_alive() {
+  for pid in $sidecar_pids; do
+    if kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
 stop() {
   rm -f "$ini"
-  if [ -n "$sidecar_pid" ]; then
-    kill -TERM "$sidecar_pid" 2>/dev/null || true
-  fi
+  for pid in $sidecar_pids; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
   timeout 5 wineboot --end-session >/dev/null 2>&1 || true
   waited=0
-  while [ -n "$sidecar_pid" ] && kill -0 "$sidecar_pid" 2>/dev/null \
-    && [ "$waited" -lt "${MT4_SIDECAR_STOP_WAIT:-3}" ]; do
+  while any_sidecar_alive && [ "$waited" -lt "${MT4_SIDECAR_STOP_WAIT:-3}" ]; do
     sleep 1
     waited=$((waited + 1))
   done
@@ -170,28 +247,40 @@ echo "$terminal_pid" >/var/run/mt4/terminal.pid
 # need longer; MT4_STARTUP_FILE_TTL sets the seconds (checked above).
 (sleep "$ttl"; rm -f "$ini") &
 
-# One optional process next to the terminal, as the same user. It shares
-# the terminal's uid, so it can read anything the terminal can, including
-# the broker password in the startup file or a password file, and the
-# account the terminal may save in the prefix. That is a limit of this
-# hook, not a boundary.
+# Optional processes next to the terminal, as the same user. They share
+# the terminal's uid, so each can read anything the terminal can,
+# including the broker password in the startup file or a password file,
+# and the account the terminal may save in the prefix. That is a limit of
+# this hook, not a boundary.
 if [ -n "${MT4_SIDECAR:-}" ]; then
   MT4_COMMON_FILES=$(python3 -m mt4runtime common-files --prefix "$WINEPREFIX" --user "$(id -un)")
   mkdir -p "$MT4_COMMON_FILES"
   export MT4_COMMON_FILES
-  "$MT4_SIDECAR" &
-  sidecar_pid=$!
-  echo "$sidecar_pid" >/var/run/mt4/sidecar.pid
+  : >/var/run/mt4/sidecar.pid
+  set -f
+  old_ifs=$IFS
+  IFS=:
+  for sidecar in $MT4_SIDECAR; do
+    IFS=$old_ifs
+    "$sidecar" &
+    sidecar_pids="$sidecar_pids $!"
+    echo "$!" >>/var/run/mt4/sidecar.pid
+    IFS=:
+  done
+  IFS=$old_ifs
+  set +f
 fi
 
-# Either process ending ends the container, so the restart policy brings
-# both back together.
+# Any of these processes ending ends the container, so the restart policy
+# brings them all back together. The others get the same bounded stop.
 while kill -0 "$terminal_pid" 2>/dev/null; do
-  if [ -n "$sidecar_pid" ] && ! kill -0 "$sidecar_pid" 2>/dev/null; then
-    echo "sidecar exited" >&2
-    wineserver -k >/dev/null 2>&1 || true
-    exit 1
-  fi
+  for pid in $sidecar_pids; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "sidecar exited" >&2
+      stop
+      exit 1
+    fi
+  done
   # In the background, so a stop signal runs the trap at once rather than
   # after the sleep.
   sleep 5 &

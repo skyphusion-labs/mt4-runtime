@@ -18,6 +18,17 @@ over a profile saved with trading on; an Expert left on another chart in
 the profile loads under the same switches; and the first start without
 hooks copies the install folder's settings, so it inherits them.
 
+`MT4_VNC` (`off`, `control`, `view`, `both`; default `off`) serves the
+display in a browser through noVNC: control on `127.0.0.1:6080`, view
+only on `127.0.0.1:6081` (x11vnc `-viewonly`, measured to drop input).
+Both bind loopback only with no password; a cloudflared route behind
+Cloudflare Access is the only way in. A viewer that exits restarts on
+its own and never stops the terminal. noVNC v1.6.0 is pinned by commit.
+`MT4_SIDECAR` now takes several executables joined by `:`; any one
+exiting gives the others the same bounded stop and ends the container.
+A sidecar exiting now runs that stop (TERM to the rest, end the Wine
+session) where it used to kill the wineserver at once.
+
 ## 0.1.5
 
 `seccomp/wine.json` replaces `seccomp=unconfined`. The file is Docker's

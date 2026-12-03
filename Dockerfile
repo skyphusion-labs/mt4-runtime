@@ -3,6 +3,8 @@ FROM ubuntu:24.04
 ARG VERSION=0.1.5
 ARG CLOUDFLARED_VERSION=2026.10.7
 ARG CLOUDFLARED_SHA256=1f99fb518b83dec2ba8d870a7cc991d82a77e6196295a3d2754ba17ab9f91872
+ARG NOVNC_VERSION=v1.6.0
+ARG NOVNC_COMMIT=a8dfd6a3ea3c74244f5ebdaa5a7f1023007a7820
 
 LABEL org.opencontainers.image.title="mt4-runtime" \
       org.opencontainers.image.version="${VERSION}" \
@@ -37,6 +39,8 @@ RUN apt-get update \
         xdotool \
         openbox \
         fonts-liberation \
+        x11vnc \
+        python3-websockify \
     && rm -rf /var/lib/apt/lists/*
 
 RUN dpkg --add-architecture i386 \
@@ -58,6 +62,19 @@ RUN curl -fsSL -o /tmp/cloudflared \
     && install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared \
     && rm -f /tmp/cloudflared \
     && cloudflared --version
+
+# noVNC is static files. The tag is cloned and its commit must match the
+# pin, so a moved tag fails the build. Only the page and its scripts are
+# kept. defaults.json makes the page connect and scale on open.
+RUN git clone --depth 1 --branch "${NOVNC_VERSION}" https://github.com/novnc/noVNC /tmp/novnc \
+    && test "$(git -C /tmp/novnc rev-parse HEAD)" = "${NOVNC_COMMIT}" \
+    && mkdir -p /opt/novnc \
+    && cp -r /tmp/novnc/app /tmp/novnc/core /tmp/novnc/vendor \
+        /tmp/novnc/vnc.html /tmp/novnc/LICENSE.txt /opt/novnc/ \
+    && printf '{"autoconnect": true, "reconnect": true, "resize": "scale"}\n' \
+        >/opt/novnc/defaults.json \
+    && ln -s vnc.html /opt/novnc/index.html \
+    && rm -rf /tmp/novnc
 
 # Ubuntu 24.04 images already have a user at uid 1000. useradd exits 4
 # when that uid is taken, so remove it before creating trader.
