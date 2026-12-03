@@ -67,15 +67,32 @@ def test_start_ini_trading_is_opt_in():
         render_start_ini(login="1", password="p", server="s", trades=True)
 
 
-def test_start_ini_login():
+def test_start_ini_login_only_turns_experts_off_first():
     text = render_start_ini(login="123", password="p w;x", server="Broker-Demo")
-    assert text == "Login=123\nPassword=p w;x\nServer=Broker-Demo\n"
+    assert text == (
+        "ExpertsEnable=false\nExpertsDllImport=false\nExpertsExpImport=false\n"
+        "ExpertsTrades=false\nLogin=123\nPassword=p w;x\nServer=Broker-Demo\n"
+    )
+
+
+def test_start_ini_with_nothing_still_turns_experts_off():
+    lines = render_start_ini().splitlines()
+    assert "ExpertsEnable=false" in lines
+    assert "ExpertsTrades=false" in lines
+
+
+def test_start_ini_experts_lines_come_before_the_password():
+    lines = render_start_ini(
+        expert="MyExpert", symbol="EURUSD", period="H1", login="1", password="p", server="s"
+    ).splitlines()
+    password_at = next(i for i, line in enumerate(lines) if line.startswith("Password="))
+    for key in ("ExpertsEnable=", "ExpertsTrades=", "ExpertsDllImport="):
+        assert next(i for i, line in enumerate(lines) if line.startswith(key)) < password_at
 
 
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {},
         {"login": "123"},
         {"login": "12a", "password": "p", "server": "s"},
         {"login": "123", "password": "p", "server": "bad server"},
@@ -87,6 +104,17 @@ def test_start_ini_login():
         {"expert": "Bot", "symbol": "EUR USD", "period": "H1"},
         {"expert": "Bot", "symbol": "EURUSD", "period": "H2"},
         {"expert": "Bot", "symbol": "EURUSD", "period": ""},
+        # fullmatch: one trailing newline is not plain either.
+        {"expert": "Bot", "symbol": "EURUSD\n", "period": "H1"},
+        {"expert": "Bot\n", "symbol": "EURUSD", "period": "H1"},
+        {"login": "123\n", "password": "p", "server": "s"},
+        {"login": "123", "password": "p", "server": "s\n"},
+        # every control character in the password, not only line breaks
+        {"login": "123", "password": "p\x1a", "server": "s"},
+        {"login": "123", "password": "p\x0c", "server": "s"},
+        {"login": "123", "password": "p\x0b", "server": "s"},
+        {"login": "123", "password": "p\t", "server": "s"},
+        {"login": "123", "password": "p\x7f", "server": "s"},
     ],
 )
 def test_start_ini_refuses(kwargs):
@@ -176,9 +204,37 @@ def test_cli_start_ini_missing_password_file(tmp_path, clean_env, capsys):
 
 def test_cli_start_ini_refuses(tmp_path, clean_env, capsys):
     out = tmp_path / "start.ini"
+    clean_env.setenv("MT4_EXPERT_TRADES", "1")
     assert main(["start-ini", "--out", str(out)]) == 2
     assert not out.exists()
-    assert "nothing" in capsys.readouterr().err
+    assert "trading needs an expert" in capsys.readouterr().err
+
+
+def test_cli_start_ini_does_not_follow_a_link(tmp_path, clean_env):
+    target = tmp_path / "elsewhere"
+    target.write_text("untouched")
+    out = tmp_path / "start.ini"
+    out.symlink_to(target)
+    clean_env.setenv("MT4_LOGIN", "42")
+    clean_env.setenv("MT4_PASSWORD", "secret")
+    clean_env.setenv("MT4_SERVER", "Demo-Server")
+    assert main(["start-ini", "--out", str(out)]) == 0
+    assert target.read_text() == "untouched"
+    assert not out.is_symlink()
+    assert b"Password=secret" in out.read_bytes()
+
+
+def test_cli_start_ini_password_file_not_utf8(tmp_path, clean_env, capsys):
+    secret = tmp_path / "pw"
+    secret.write_bytes(b"abc\xffdef")
+    out = tmp_path / "start.ini"
+    clean_env.setenv("MT4_LOGIN", "42")
+    clean_env.setenv("MT4_PASSWORD_FILE", str(secret))
+    clean_env.setenv("MT4_SERVER", "Demo-Server")
+    assert main(["start-ini", "--out", str(out)]) == 2
+    err = capsys.readouterr().err
+    assert err.strip() == "password file: not UTF-8"
+    assert not out.exists()
 
 
 def test_cli_compile_log(tmp_path):

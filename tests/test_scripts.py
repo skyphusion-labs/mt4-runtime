@@ -202,14 +202,71 @@ def test_stop_wait_is_bounded(tmp_path):
     assert time.monotonic() - start < 8
 
 
-def test_trading_without_an_expert_refuses(tmp_path):
+def _block(name):
     text = (ROOT / "entrypoint.sh").read_text()
-    block = text[text.index("# trades-begin") : text.index("# trades-end")]
+    return text[text.index(f"# {name}-begin") : text.index(f"# {name}-end")]
+
+
+def _checks(env_overrides):
     env = dict(os.environ)
-    env.pop("MT4_EXPERT", None)
-    env["MT4_EXPERT_TRADES"] = "1"
-    result = subprocess.run(["sh", "-c", block + "\nexit 0\n"], env=env, capture_output=True, text=True, check=False)
+    for key in ("MT4_EXPERT", "MT4_EXPERT_TRADES", "MT4_STARTUP_FILE_TTL", "MT4_SIDECAR"):
+        env.pop(key, None)
+    env.update(env_overrides)
+    return subprocess.run(
+        ["sh", "-c", "set -eu\n" + _block("checks") + "\nexit 0\n"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_trading_without_an_expert_refuses():
+    result = _checks({"MT4_EXPERT_TRADES": "1"})
     assert result.returncode == 2
     assert "needs an Expert" in result.stderr
-    env["MT4_EXPERT"] = "MyExpert"
-    assert subprocess.run(["sh", "-c", block + "\nexit 0\n"], env=env, check=False).returncode == 0
+    assert _checks({"MT4_EXPERT_TRADES": "1", "MT4_EXPERT": "MyExpert"}).returncode == 0
+
+
+@pytest.mark.parametrize("ttl", ["0", "5", "abc", "1.5", "-60", "60s"])
+def test_a_bad_startup_file_ttl_refuses(ttl):
+    result = _checks({"MT4_STARTUP_FILE_TTL": ttl})
+    assert result.returncode == 2
+    assert "MT4_STARTUP_FILE_TTL" in result.stderr
+
+
+def test_a_good_ttl_passes():
+    assert _checks({}).returncode == 0
+    assert _checks({"MT4_STARTUP_FILE_TTL": "120"}).returncode == 0
+    # Empty is unset: the default of 60.
+    assert _checks({"MT4_STARTUP_FILE_TTL": ""}).returncode == 0
+
+
+def test_a_sidecar_that_is_not_executable_refuses_before_the_terminal(tmp_path):
+    plain = tmp_path / "sidecar.sh"
+    plain.write_text("#!/bin/sh\n")
+    result = _checks({"MT4_SIDECAR": str(plain)})
+    assert result.returncode == 2
+    assert "not an executable" in result.stderr
+    assert _checks({"MT4_SIDECAR": str(tmp_path / "missing")}).returncode == 2
+    plain.chmod(0o755)
+    assert _checks({"MT4_SIDECAR": str(plain)}).returncode == 0
+
+
+@pytest.mark.parametrize("winepath", ["exit 1", "exit 0"])
+def test_a_failed_winepath_stops_before_the_terminal(tmp_path, winepath):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "winepath").write_text(f"#!/bin/sh\n{winepath}\n")
+    (bin_dir / "winepath").chmod(0o755)
+    env = dict(os.environ)
+    env.update(PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", PYTHONPATH=str(ROOT))
+    for key in ("MT4_EXPERT", "MT4_EXPERT_TRADES", "MT4_LOGIN", "MT4_PASSWORD", "MT4_SERVER"):
+        env.pop(key, None)
+    ini = tmp_path / "start.ini"
+    script = f'set -eu\nini="{ini}"\n' + _block("ini") + "\necho TERMINAL-WOULD-START\n"
+    result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "TERMINAL-WOULD-START" not in result.stdout
+    # The file was still written, with Experts off, before winepath ran.
+    assert "ExpertsTrades=false" in ini.read_text()

@@ -29,7 +29,7 @@ def common_files_dir(prefix: str, user: str) -> str:
     """
     if not prefix or not prefix.strip():
         raise StartupConfigError("prefix is empty")
-    if not _USER.match(user or ""):
+    if not _USER.fullmatch(user or ""):
         raise StartupConfigError("wine user name is not plain")
     return os.path.join(
         os.path.abspath(prefix),
@@ -46,8 +46,10 @@ def common_files_dir(prefix: str, user: str) -> str:
 
 
 def _value(name: str, text: str) -> str:
-    if "\n" in text or "\r" in text or "\x00" in text:
-        raise StartupConfigError(f"{name} must be one line")
+    # Any control character, not just line breaks: a reader that takes
+    # Ctrl-Z as end of file would drop every line after this one.
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise StartupConfigError(f"{name} must not contain control characters")
     return text
 
 
@@ -63,29 +65,19 @@ def render_start_ini(
 ) -> str:
     """Return a terminal.exe startup file, or raise StartupConfigError.
 
-    MT4 reads flat key=value lines. The Expert is attached to one chart of
-    symbol and period. Expert trading stays off unless trades is True; then
-    it is on without the confirm dialog, because nobody is at the Xvfb
-    display to click it. Whatever gates the Expert's orders after that is
-    the operator's concern.
+    MT4 reads flat key=value lines. Every file states the Experts settings,
+    first, so the switch does not depend on what an earlier start left in
+    the profile. With no Expert, Experts are off. With one, it is attached
+    to one chart of symbol and period, and Expert trading stays off unless
+    trades is True; then it is on without the confirm dialog, because
+    nobody is at the Xvfb display to click it. Whatever gates the Expert's
+    orders after that is the operator's concern.
     """
     lines: list[str] = []
-    if login or password or server:
-        if not (login and password and server):
-            raise StartupConfigError("login, password and server go together")
-        if not _LOGIN.match(login):
-            raise StartupConfigError("login must be digits")
-        if not _SERVER.match(server):
-            raise StartupConfigError("server name is not plain")
-        lines += [
-            f"Login={login}",
-            f"Password={_value('password', password)}",
-            f"Server={server}",
-        ]
     if expert:
-        if not _EXPERT.match(expert):
+        if not _EXPERT.fullmatch(expert):
             raise StartupConfigError("expert name is not plain")
-        if not _SYMBOL.match(symbol or ""):
+        if not _SYMBOL.fullmatch(symbol or ""):
             raise StartupConfigError("an expert needs a plain symbol")
         if (period or "").upper() not in PERIODS:
             raise StartupConfigError("an expert needs a period such as H1")
@@ -95,14 +87,30 @@ def render_start_ini(
             "ExpertsExpImport=false",
             f"ExpertsTrades={'true' if trades else 'false'}",
             "ExpertsTradesConfirm=false",
-            f"Symbol={symbol}",
-            f"Period={period.upper()}",
-            f"Expert={expert}",
         ]
     elif trades:
         raise StartupConfigError("trading needs an expert")
-    if not lines:
-        raise StartupConfigError("nothing to put in the startup file")
+    else:
+        lines += [
+            "ExpertsEnable=false",
+            "ExpertsDllImport=false",
+            "ExpertsExpImport=false",
+            "ExpertsTrades=false",
+        ]
+    if login or password or server:
+        if not (login and password and server):
+            raise StartupConfigError("login, password and server go together")
+        if not _LOGIN.fullmatch(login):
+            raise StartupConfigError("login must be digits")
+        if not _SERVER.fullmatch(server):
+            raise StartupConfigError("server name is not plain")
+        lines += [
+            f"Login={login}",
+            f"Password={_value('password', password)}",
+            f"Server={server}",
+        ]
+    if expert:
+        lines += [f"Symbol={symbol}", f"Period={period.upper()}", f"Expert={expert}"]
     return "\n".join(lines) + "\n"
 
 

@@ -2,14 +2,18 @@
 
 ## Unreleased
 
-Optional Expert and sidecar hooks. `MT4_EXPERT_SOURCE` compiles a mounted
-Expert with MetaEditor under Wine and trusts only a fresh `.ex4` and a
-0-error log. A startup file (0600, in `/dev/shm`) can log in and attach
-the Expert to one chart; Expert trading stays off unless
-`MT4_EXPERT_TRADES=1`. `MT4_SIDECAR` runs one process next to the
-terminal with `MT4_COMMON_FILES` set. The terminal and the sidecar share
-one user and are not isolated from each other. Without these variables
-the container behaves as before.
+Optional Expert, startup-file and sidecar hooks. `MT4_EXPERT_SOURCE`
+compiles a mounted Expert with MetaEditor under Wine and trusts only a
+fresh `.ex4` and a 0-error log. Every hook start writes a startup file
+(0600, a new file in `/dev/shm`) whose first lines state the Experts
+switches: off without an Expert, and trading off unless
+`MT4_EXPERT_TRADES=1`. It can also log in (`MT4_PASSWORD_FILE`
+preferred) and attach the Expert to one chart. `MT4_SIDECAR` runs one
+process next to the terminal with `MT4_COMMON_FILES` set; on stop it
+gets SIGTERM and a bounded wait. Bad settings are refused before the
+terminal starts. The terminal and the sidecar share one user and are not
+isolated from each other. Without these variables the container behaves
+as before.
 
 ## 0.1.5
 

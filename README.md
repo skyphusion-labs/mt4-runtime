@@ -24,32 +24,51 @@ before.
 | --- | --- |
 | `MT4_EXPERT_SOURCE` | Path to a mounted `.mq4`. It is copied into `MQL4/Experts` and compiled with MetaEditor under Wine. A clean compile is a fresh `.ex4` and a log that reports 0 errors; MetaEditor's exit code is ignored, because it is 1 on success and 0 on failure. |
 | `MT4_EXPERT`, `MT4_SYMBOL`, `MT4_PERIOD` | Attach that Expert to one chart at start. `MT4_EXPERT` defaults to the source's file name. |
-| `MT4_EXPERT_TRADES` | `1` lets the Expert trade. Anything else leaves Expert trading off. |
+| `MT4_EXPERT_TRADES` | `1` lets the Expert trade. Anything else leaves Expert trading off. `1` without an Expert stops the container at start. |
 | `MT4_LOGIN`, `MT4_SERVER`, `MT4_PASSWORD_FILE` | Log in at start. All three, or none; without `MT4_LOGIN` no password is read. `MT4_PASSWORD` works too, but then the password is in the container's environment and in `docker inspect`. |
 | `MT4_SIDECAR` | An executable run next to the terminal, with `MT4_COMMON_FILES` set to Terminal Common Files inside the Wine prefix. If either process exits, the container exits. |
 
 With any of these set, the terminal starts `/portable`, so its data
-folder is the install folder.
+folder is the install folder, and it gets a startup file on every start.
+That file always states the Experts switches, first: with no Expert,
+Experts and Expert trading are off; with one, trading is on only when
+`MT4_EXPERT_TRADES=1`. So a profile an earlier start left in the
+`mt4-prefix` volume does not decide them.
 
-The startup file holds the broker password. It is written to `/dev/shm`,
-which is a tmpfs in every Docker container, mode 0600, and deleted
-`MT4_STARTUP_FILE_TTL` seconds (default 60) after the terminal starts, or
-when the entrypoint exits. If a slow first start has not read it by then,
-the login fails without a clear sign; raise the value.
+The startup file holds the broker password. It is written to
+`/dev/shm`, a tmpfs, as a new file (any file or link already at the path
+is removed first), mode 0600, and deleted `MT4_STARTUP_FILE_TTL` seconds
+after the terminal starts (a whole number, at least 10, default 60) or
+when the entrypoint exits. `MT4_PASSWORD` is unset before the terminal
+and the sidecar start.
 
-`MT4_EXPERT_TRADES=1` without an Expert stops the container at start.
+Refused before the terminal starts: `MT4_EXPERT_TRADES=1` without an
+Expert, a bad `MT4_STARTUP_FILE_TTL`, an `MT4_SIDECAR` that is not an
+executable file, and a startup file `winepath` cannot name.
 
-On `docker stop` the sidecar gets SIGTERM and up to
-`MT4_SIDECAR_STOP_WAIT` seconds (default 3) to exit, while the Wine
-session is ended so the terminal can close cleanly. Keep the sum under
-Docker's stop timeout (10 s by default).
+On `docker stop`, and when the terminal exits on its own, the sidecar
+gets SIGTERM and up to `MT4_SIDECAR_STOP_WAIT` seconds (default 3) to
+exit, while the Wine session is ended so the terminal can close cleanly.
+Docker allows 10 seconds by default; a wait above about 5 seconds needs a
+larger `stop_grace_period` (or `docker stop -t`), or the rest is SIGKILL.
 
 Limits, stated plainly:
 
 * The terminal, the Expert it runs, and the sidecar run as the same user
-  (`trader`) and start from the same environment. Each can read what the
-  others can, including the broker password and any secret given to the
-  sidecar. This is not a boundary between them.
+  (`trader`). Each can read what the others can: the startup file, a
+  password file, any secret given to the sidecar, and the account the
+  terminal may save in the `mt4-prefix` volume. This is not a boundary
+  between them.
+* If the terminal does not read the startup file (for example, a first
+  start slower than `MT4_STARTUP_FILE_TTL`), the profile kept in the
+  volume decides the Experts switches, and the login fails without a
+  clear sign. Raise the value for a slow first start.
+* `/dev/shm` is private to the container unless its IPC namespace is
+  shared (`--ipc=host` or `--ipc=container:`). Then other processes can
+  reach the startup file's directory.
+* With none of the hook variables set, the terminal runs without
+  `/portable` and without a startup file, as before; it uses its own
+  data folder, not the install folder.
 * The Expert initialises only after the terminal is logged in and the
   chart has data. Without a broker login it never answers anything.
 

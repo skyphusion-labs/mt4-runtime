@@ -126,11 +126,21 @@ def _start_ini(out: str) -> int:
     except OSError as exc:
         print(f"password file: {exc.strerror}", file=sys.stderr)
         return 2
+    except UnicodeDecodeError:
+        # The exception text quotes a byte of the file; do not print it.
+        print("password file: not UTF-8", file=sys.stderr)
+        return 2
     except StartupConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 2
     # The file can hold the broker password, so nobody else may read it.
-    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # Remove whatever is at the path and create a new file there: never
+    # follow a link someone else left, never write into their file.
+    try:
+        os.unlink(out)
+    except FileNotFoundError:
+        pass
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", newline="\r\n") as handle:
         handle.write(text)
     os.chmod(out, 0o600)

@@ -13,6 +13,9 @@ export HOME="${HOME:-/home/trader}"
 if [ "$(id -u)" -eq 0 ]; then
   mkdir -p "$WINEPREFIX" "$HOME/log" /var/run/mt4
   chown -R trader:trader "$WINEPREFIX" "$HOME" /var/run/mt4
+  # --preserve-environment would carry root's USER across; Wine and the
+  # Common Files path both have to name trader.
+  export USER=trader LOGNAME=trader
   exec runuser --preserve-environment -u trader -- "$0" "$@"
 fi
 
@@ -79,22 +82,39 @@ if [ -n "${MT4_EXPERT_SOURCE:-}" ]; then
   export MT4_EXPERT
 fi
 
-# trades-begin
+# checks-begin
+# Everything that can be refused is refused before the terminal starts.
 if [ "${MT4_EXPERT_TRADES:-0}" = "1" ] && [ -z "${MT4_EXPERT:-}" ]; then
   echo "MT4_EXPERT_TRADES=1 needs an Expert (MT4_EXPERT or MT4_EXPERT_SOURCE)" >&2
   exit 2
 fi
-# trades-end
+ttl="${MT4_STARTUP_FILE_TTL:-60}"
+case "$ttl" in
+  '' | *[!0-9]*)
+    echo "MT4_STARTUP_FILE_TTL must be a whole number of seconds" >&2
+    exit 2
+    ;;
+esac
+if [ "$ttl" -lt 10 ]; then
+  echo "MT4_STARTUP_FILE_TTL must be at least 10 seconds" >&2
+  exit 2
+fi
+if [ -n "${MT4_SIDECAR:-}" ] && [ ! -x "$MT4_SIDECAR" ]; then
+  echo "MT4_SIDECAR $MT4_SIDECAR is not an executable file" >&2
+  exit 2
+fi
+# checks-end
 
 # Unchanged when no hook is asked for: the terminal is the process.
 if [ -z "${MT4_EXPERT:-}" ] && [ -z "${MT4_LOGIN:-}" ] && [ -z "${MT4_SIDECAR:-}" ]; then
   exec wine "$terminal"
 fi
 
-# The startup file can hold the broker password. /dev/shm is a tmpfs in
-# every Docker container, so the file never reaches the writable layer and
-# is gone when the container stops, however it stops. The trap also
-# removes it on a normal exit.
+# The startup file can hold the broker password. /dev/shm is a tmpfs, so
+# the file never reaches the writable layer and is gone when the container
+# stops, however it stops. The trap also removes it on a normal exit. It
+# is private to this container unless the IPC namespace is shared
+# (--ipc=host or --ipc=container:).
 ini=/dev/shm/mt4-start.ini
 sidecar_pid=""
 # stop-begin
@@ -123,26 +143,37 @@ trap 'stop; exit 143' TERM INT
 
 # /portable keeps the data folder, and so MQL4/Experts, in the install
 # folder, where deploy-expert.sh put the compiled Expert.
-set -- /portable
-if [ -n "${MT4_EXPERT:-}" ] || [ -n "${MT4_LOGIN:-}" ]; then
-  python3 -m mt4runtime start-ini --out "$ini"
-  set -- "$@" "$(winepath -w "$ini")"
+# A startup file on every hook start, even with no Expert and no login:
+# it states the Experts switches, so an earlier start's profile cannot
+# leave Expert trading on.
+# ini-begin
+python3 -m mt4runtime start-ini --out "$ini"
+# Assigned first: a failed substitution inside `set --` would not stop
+# the script, and the terminal would start without the file.
+win_ini=$(winepath -w "$ini")
+if [ -z "$win_ini" ]; then
+  echo "winepath gave no path for the startup file" >&2
+  exit 1
 fi
+# ini-end
+unset MT4_PASSWORD
+set -- /portable "$win_ini"
 
 wine "$terminal" "$@" >"$HOME/log/terminal.log" 2>&1 &
 terminal_pid=$!
 echo "$terminal_pid" >/var/run/mt4/terminal.pid
 
 # The terminal reads the startup file at launch. A slow first start may
-# need longer; MT4_STARTUP_FILE_TTL sets the seconds.
-(sleep "${MT4_STARTUP_FILE_TTL:-60}"; rm -f "$ini") &
+# need longer; MT4_STARTUP_FILE_TTL sets the seconds (checked above).
+(sleep "$ttl"; rm -f "$ini") &
 
 # One optional process next to the terminal, as the same user. It shares
-# the terminal's uid and environment, so it can read anything the
-# terminal can, including the broker password. That is a limit of this
+# the terminal's uid, so it can read anything the terminal can, including
+# the broker password in the startup file or a password file, and the
+# account the terminal may save in the prefix. That is a limit of this
 # hook, not a boundary.
 if [ -n "${MT4_SIDECAR:-}" ]; then
-  MT4_COMMON_FILES=$(python3 -m mt4runtime common-files --prefix "$WINEPREFIX" --user "${USER:-$(id -un)}")
+  MT4_COMMON_FILES=$(python3 -m mt4runtime common-files --prefix "$WINEPREFIX" --user "$(id -un)")
   mkdir -p "$MT4_COMMON_FILES"
   export MT4_COMMON_FILES
   "$MT4_SIDECAR" &
@@ -164,7 +195,6 @@ while kill -0 "$terminal_pid" 2>/dev/null; do
   wait $! || true
 done
 echo "terminal exited" >&2
-if [ -n "$sidecar_pid" ]; then
-  kill "$sidecar_pid" 2>/dev/null || true
-fi
+# Same bounded TERM-and-wait for the sidecar as on docker stop.
+stop
 exit 1
