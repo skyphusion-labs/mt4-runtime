@@ -26,10 +26,12 @@ Cloudflare Access is the only way in. A viewer that exits restarts on
 its own, backing off to 60 s, and never stops the terminal; its logs are
 capped at 1 MB. The healthcheck checks the viewer processes, not the
 restart loop. noVNC v1.6.0 is pinned by commit.
-`MT4_VNC_ORIGIN` is required with any viewer and is passed to
-websockify's `ExpectOrigin` plugin: a WebSocket from any other Origin, or
-none, gets 403 (measured), so another site cannot drive the terminal with
-the operator's Access cookie. `mandatory.json` pins the page's socket to
+`MT4_VNC_ORIGIN_CONTROL` and `MT4_VNC_ORIGIN_VIEW` are required with
+their viewers and passed to that viewer's websockify `ExpectOrigin`
+plugin: a WebSocket from any other Origin, none, or the other viewer's
+page gets 403 (measured), so another site cannot drive the terminal with
+the operator's Access cookie. Each origin must be as a browser sends it
+(lowercase host, port 1 to 65535, not 443). `mandatory.json` pins the page's socket to
 its own origin. The view viewer runs with `-nosel`. noVNC subfolders no
 longer list. Viewer health moved out of the container healthcheck into
 `scripts/viewercheck.sh`. noVNC's licence texts ship in the image and

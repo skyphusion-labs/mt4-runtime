@@ -4,8 +4,8 @@
 #
 # Every hostname here needs its own Cloudflare Access application, with its
 # cookie set to SameSite Strict. The services behind them ask for no
-# password of their own. MT4_VNC_ORIGIN lists the two terminal hostnames
-# as https origins.
+# password of their own. MT4_VNC_ORIGIN_CONTROL is https://terminal...
+# and MT4_VNC_ORIGIN_VIEW is https://terminal-view... below.
 tunnel: example
 credentials-file: /home/trader/.cloudflared/example.json
 

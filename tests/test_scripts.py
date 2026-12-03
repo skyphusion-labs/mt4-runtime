@@ -461,16 +461,21 @@ def test_several_sidecars_start_and_one_exiting_stops_the_rest(tmp_path):
 
 
 ORIGIN = "https://terminal.example.com"
+VIEW_ORIGIN = "https://terminal-view.example.com"
 
 
-def _vnc_check(value, origin=ORIGIN):
+def _vnc_check(value, control=ORIGIN, view=VIEW_ORIGIN, legacy=None):
     env = dict(os.environ)
-    env.pop("MT4_VNC", None)
-    env.pop("MT4_VNC_ORIGIN", None)
+    for key in ("MT4_VNC", "MT4_VNC_ORIGIN", "MT4_VNC_ORIGIN_CONTROL", "MT4_VNC_ORIGIN_VIEW"):
+        env.pop(key, None)
     if value is not None:
         env["MT4_VNC"] = value
-    if origin is not None:
-        env["MT4_VNC_ORIGIN"] = origin
+    if control is not None:
+        env["MT4_VNC_ORIGIN_CONTROL"] = control
+    if view is not None:
+        env["MT4_VNC_ORIGIN_VIEW"] = view
+    if legacy is not None:
+        env["MT4_VNC_ORIGIN"] = legacy
     return subprocess.run(
         ["sh", "-c", "set -eu\n" + _block("vnc-check") + "\nexit 0\n"],
         env=env,
@@ -492,16 +497,38 @@ def test_a_bad_vnc_mode_refuses(value):
     assert "MT4_VNC" in result.stderr
 
 
-@pytest.mark.parametrize("mode", ["control", "view", "both"])
-@pytest.mark.parametrize("origin", [None, "", "   "])
-def test_a_viewer_without_an_origin_refuses(mode, origin):
-    result = _vnc_check(mode, origin=origin)
+@pytest.mark.parametrize(
+    "mode, missing",
+    [
+        ("control", "MT4_VNC_ORIGIN_CONTROL"),
+        ("view", "MT4_VNC_ORIGIN_VIEW"),
+        ("both", "MT4_VNC_ORIGIN_CONTROL"),
+        ("both", "MT4_VNC_ORIGIN_VIEW"),
+    ],
+)
+@pytest.mark.parametrize("empty", [None, "", "   "])
+def test_each_viewer_needs_its_own_origin(mode, missing, empty):
+    kwargs = {"control": ORIGIN, "view": VIEW_ORIGIN}
+    kwargs["control" if missing.endswith("CONTROL") else "view"] = empty
+    result = _vnc_check(mode, **kwargs)
     assert result.returncode == 2
-    assert "MT4_VNC_ORIGIN" in result.stderr
+    assert missing in result.stderr
+
+
+def test_a_viewer_needs_only_its_own_origin():
+    assert _vnc_check("control", view=None).returncode == 0
+    assert _vnc_check("view", control=None).returncode == 0
 
 
 def test_off_needs_no_origin():
-    assert _vnc_check("off", origin=None).returncode == 0
+    assert _vnc_check("off", control=None, view=None).returncode == 0
+
+
+def test_the_single_origin_variable_is_refused_by_name():
+    result = _vnc_check("control", legacy=ORIGIN)
+    assert result.returncode == 2
+    assert "MT4_VNC_ORIGIN_CONTROL" in result.stderr
+    assert _vnc_check("off", legacy=ORIGIN).returncode == 2
 
 
 @pytest.mark.parametrize(
@@ -509,11 +536,15 @@ def test_off_needs_no_origin():
     [
         "https://terminal.example.com",
         "https://terminal.example.com:8443",
+        "https://terminal.example.com:1",
+        "https://terminal.example.com:65535",
         "https://a.example.com https://b.example.com",
+        "https://localhost:6080",
     ],
 )
 def test_good_origins_pass(origin):
-    assert _vnc_check("control", origin=origin).returncode == 0
+    assert _vnc_check("control", control=origin).returncode == 0
+    assert _vnc_check("view", view=origin).returncode == 0
 
 
 @pytest.mark.parametrize(
@@ -530,10 +561,23 @@ def test_good_origins_pass(origin):
         "https://a:1:2",
         "https://*",
         "https://ok.example.com http://bad.example.com",
+        # A browser sends none of these, so ExpectOrigin would 403 every time.
+        "https://terminal.example.com:443",
+        "https://terminal.example.com:abc",
+        "https://terminal.example.com:0",
+        "https://terminal.example.com:08443",
+        "https://terminal.example.com:65536",
+        "https://terminal.example.com:999999",
+        "https://Terminal.example.com",
+        "https://.example.com",
+        "https://terminal.example.com.",
+        "https://a..example.com",
+        "https://-a.example.com",
     ],
 )
-def test_bad_origins_refuse(origin):
-    result = _vnc_check("both", origin=origin)
+@pytest.mark.parametrize("which", ["control", "view"])
+def test_bad_origins_refuse(origin, which):
+    result = _vnc_check(which, **{which: origin})
     assert result.returncode == 2
     assert "is not https://host" in result.stderr
 
@@ -572,7 +616,8 @@ def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
         HOME=str(home),
         DISPLAY=":99",
         MT4_VNC=mode,
-        MT4_VNC_ORIGIN=f"{ORIGIN} https://other.example.com",
+        MT4_VNC_ORIGIN_CONTROL=f"{ORIGIN} https://other.example.com",
+        MT4_VNC_ORIGIN_VIEW=VIEW_ORIGIN,
         STUB_LOG=str(log),
     )
     proc = subprocess.Popen(
@@ -597,20 +642,21 @@ def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
     for call in vnc:
         assert "-localhost" in call.split()
         assert "-display :99" in call
-    plugin = (
-        "websockify --web /opt/novnc --auth-plugin ExpectOrigin "
-        f"--auth-source {ORIGIN} https://other.example.com"
-    )
+    base = "websockify --web /opt/novnc --auth-plugin ExpectOrigin --auth-source "
+    control_cmd = f"{base}{ORIGIN} https://other.example.com 127.0.0.1:6080 127.0.0.1:5900"
+    view_cmd = f"{base}{VIEW_ORIGIN} 127.0.0.1:6081 127.0.0.1:5901"
     for call in web:
-        assert call.startswith(plugin + " 127.0.0.1:")
+        assert call in (control_cmd, view_cmd)
     if "control" in expected:
         assert any(
             "-rfbport 5900" in c and "-viewonly" not in c and "-nosel" not in c for c in vnc
         )
-        assert f"{plugin} 127.0.0.1:6080 127.0.0.1:5900" in web
+        # The control socket never takes the view page's origin.
+        assert control_cmd in web
+        assert VIEW_ORIGIN not in control_cmd
     if "view" in expected:
         assert any(c.endswith("-viewonly -nosel") and "-rfbport 5901" in c for c in vnc)
-        assert f"{plugin} 127.0.0.1:6081 127.0.0.1:5901" in web
+        assert view_cmd in web
 
 
 def test_root_hands_over_as_trader(tmp_path):
@@ -697,7 +743,7 @@ def test_a_viewer_that_keeps_failing_backs_off_and_caps_its_log(tmp_path):
         HOME=str(home),
         DISPLAY=":99",
         MT4_VNC="control",
-        MT4_VNC_ORIGIN=ORIGIN,
+        MT4_VNC_ORIGIN_CONTROL=ORIGIN,
     )
     proc = subprocess.Popen(
         ["sh", "-c", "set -eu\n" + block + "\nsleep 9\n"], env=env, start_new_session=True

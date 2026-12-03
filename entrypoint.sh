@@ -34,30 +34,69 @@ case "${MT4_VNC:-off}" in
     ;;
 esac
 # websockify does not check Origin and x11vnc asks for no password, so
-# without this any page the viewer's browser opens could drive the socket
-# with the Access cookie. MT4_VNC_ORIGIN is the allowed origins, separated
-# by spaces, each exactly https://host or https://host:port.
-if [ "${MT4_VNC:-off}" != "off" ]; then
-  if [ -z "$(printf '%s' "${MT4_VNC_ORIGIN:-}" | tr -d ' ')" ]; then
-    echo "MT4_VNC needs MT4_VNC_ORIGIN, the https origin of the viewer page" >&2
+# without an Origin check any page the viewer's browser opens could drive
+# the socket with the Access cookie. Each viewer has its own list, so the
+# control socket never accepts the view page's origin: the two hostnames
+# are same-site, so SameSite cannot keep them apart.
+# MT4_VNC_ORIGIN_CONTROL and MT4_VNC_ORIGIN_VIEW are the allowed origins,
+# separated by spaces, each exactly as a browser sends it: https://host
+# with a lowercase host, or https://host:port with a port of 1 to 65535,
+# no leading zero, and not 443 (a browser leaves the default port out, and
+# ExpectOrigin compares the whole string).
+if [ -n "${MT4_VNC_ORIGIN:-}" ]; then
+  echo "MT4_VNC_ORIGIN is replaced by MT4_VNC_ORIGIN_CONTROL and MT4_VNC_ORIGIN_VIEW" >&2
+  exit 2
+fi
+check_origins() {
+  if [ -z "$(printf '%s' "$2" | tr -d ' ')" ]; then
+    echo "MT4_VNC=${MT4_VNC} needs $1, the https origin of that viewer's page" >&2
     exit 2
   fi
   set -f
-  for origin in $MT4_VNC_ORIGIN; do
-    host=${origin#https://}
+  for origin in $2; do
+    host=""
+    port=""
     case "$origin" in
-      https://*) ;;
-      *) host="" ;;
+      https://*) host=${origin#https://} ;;
     esac
     case "$host" in
-      '' | :* | *[!A-Za-z0-9.:-]* | *:*:* | *:)
-        echo "MT4_VNC_ORIGIN $origin is not https://host or https://host:port" >&2
-        exit 2
+      *:*)
+        port=${host#*:}
+        host=${host%%:*}
         ;;
     esac
+    bad=0
+    case "$host" in
+      '' | .* | *. | *..* | -* | *[!a-z0-9.-]*) bad=1 ;;
+    esac
+    case "$origin" in
+      *:) bad=1 ;;
+    esac
+    if [ -n "$port" ]; then
+      case "$port" in
+        0* | *[!0-9]*) bad=1 ;;
+        *)
+          if [ "${#port}" -gt 5 ] || [ "$port" -gt 65535 ] || [ "$port" -eq 443 ]; then
+            bad=1
+          fi
+          ;;
+      esac
+    fi
+    if [ "$bad" -ne 0 ]; then
+      echo "$1 $origin is not https://host or https://host:port as a browser sends it (lowercase host, port 1 to 65535, not 443)" >&2
+      exit 2
+    fi
   done
   set +f
-fi
+}
+case "${MT4_VNC:-off}" in
+  control) check_origins MT4_VNC_ORIGIN_CONTROL "${MT4_VNC_ORIGIN_CONTROL:-}" ;;
+  view) check_origins MT4_VNC_ORIGIN_VIEW "${MT4_VNC_ORIGIN_VIEW:-}" ;;
+  both)
+    check_origins MT4_VNC_ORIGIN_CONTROL "${MT4_VNC_ORIGIN_CONTROL:-}"
+    check_origins MT4_VNC_ORIGIN_VIEW "${MT4_VNC_ORIGIN_VIEW:-}"
+    ;;
+esac
 # vnc-check-end
 
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp >"$HOME/log/xvfb.log" 2>&1 &
@@ -113,7 +152,7 @@ start_vnc() {
         -nopw -quiet $4 >>"$HOME/log/x11vnc-$1.log" 2>&1 &
       vnc=$!
       websockify --web /opt/novnc \
-        --auth-plugin ExpectOrigin --auth-source "$MT4_VNC_ORIGIN" \
+        --auth-plugin ExpectOrigin --auth-source "$5" \
         "127.0.0.1:$3" "127.0.0.1:$2" >>"$HOME/log/novnc-$1.log" 2>&1 &
       web=$!
       echo "$vnc $web" >"/var/run/mt4/vnc-$1.pid"
@@ -138,11 +177,11 @@ start_vnc() {
   ) &
 }
 case "${MT4_VNC:-off}" in
-  control) start_vnc control 5900 6080 "" ;;
-  view) start_vnc view 5901 6081 "-viewonly -nosel" ;;
+  control) start_vnc control 5900 6080 "" "$MT4_VNC_ORIGIN_CONTROL" ;;
+  view) start_vnc view 5901 6081 "-viewonly -nosel" "$MT4_VNC_ORIGIN_VIEW" ;;
   both)
-    start_vnc control 5900 6080 ""
-    start_vnc view 5901 6081 "-viewonly -nosel"
+    start_vnc control 5900 6080 "" "$MT4_VNC_ORIGIN_CONTROL"
+    start_vnc view 5901 6081 "-viewonly -nosel" "$MT4_VNC_ORIGIN_VIEW"
     ;;
 esac
 # vnc-end

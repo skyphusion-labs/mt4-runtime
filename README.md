@@ -99,15 +99,23 @@ default.
 
 Any other value stops the container before Xvfb starts.
 
-`MT4_VNC_ORIGIN` is required with any viewer: the https origin the page
-is served from, for example `https://terminal.example.com`, or several
-separated by spaces (one per route, since 6080 and 6081 sit on different
-hostnames). Each must be exactly `https://host` or `https://host:port`.
-websockify is started with `--auth-plugin ExpectOrigin`, so a WebSocket
-whose `Origin` is not listed, or has none, gets 403. Without that check,
-any page the viewer's browser opens while signed in to Access could open
-the socket with the Access cookie and drive the terminal (measured with
-websockify 0.10: a foreign Origin got 101 before, 403 now). Also set each
+Each viewer needs the https origin its page is served from:
+`MT4_VNC_ORIGIN_CONTROL` for `control`, `MT4_VNC_ORIGIN_VIEW` for `view`,
+both for `both`, for example `https://terminal.example.com` and
+`https://terminal-view.example.com`. Several are separated by spaces.
+Each must be written as a browser sends it: a lowercase host, and a port
+only when it is not the default, 1 to 65535 with no leading zero (`:443`
+is refused, because a browser leaves it out and the check compares the
+whole string). The old single `MT4_VNC_ORIGIN` is refused by name.
+websockify is started with `--auth-plugin ExpectOrigin` and that viewer's
+list, so a WebSocket whose `Origin` is not listed, or has none, gets 403.
+The lists are separate so the control socket never accepts the view
+page's origin: the two hostnames are same-site, so the cookie's SameSite
+setting cannot keep them apart. Without the check, any page the viewer's
+browser opens while signed in to Access could open the socket with the
+Access cookie and drive the terminal (measured with websockify 0.10: a
+foreign Origin got 101 before; now a foreign Origin, no Origin, and the
+other viewer's origin get 403, and each page's own gets 101). Also set each
 Access application's cookie to SameSite Strict.
 
 The page is `/` on either port; it connects and scales to the window on
