@@ -15,6 +15,35 @@ the MetaQuotes installer report a debugger and stop. It publishes no
 ports. cloudflared starts only when
 `CLOUDFLARE_TUNNEL_TOKEN` is set, and it dials out.
 
+## Expert and sidecar hooks
+
+All optional. With none of these set, the container runs the terminal as
+before.
+
+| Variable | Effect |
+| --- | --- |
+| `MT4_EXPERT_SOURCE` | Path to a mounted `.mq4`. It is copied into `MQL4/Experts` and compiled with MetaEditor under Wine. A clean compile is a fresh `.ex4` and a log that reports 0 errors; MetaEditor's exit code is ignored, because it is 1 on success and 0 on failure. |
+| `MT4_EXPERT`, `MT4_SYMBOL`, `MT4_PERIOD` | Attach that Expert to one chart at start. `MT4_EXPERT` defaults to the source's file name. |
+| `MT4_EXPERT_TRADES` | `1` lets the Expert trade. Anything else leaves Expert trading off. |
+| `MT4_LOGIN`, `MT4_SERVER`, `MT4_PASSWORD_FILE` | Log in at start. All three, or none. `MT4_PASSWORD` works too, but then the password is in the container's environment and in `docker inspect`. |
+| `MT4_SIDECAR` | An executable run next to the terminal, with `MT4_COMMON_FILES` set to Terminal Common Files inside the Wine prefix. If either process exits, the container exits. |
+
+With any of these set, the terminal starts `/portable`, so its data
+folder is the install folder.
+
+The startup file holds the broker password. It is written to `/dev/shm`,
+which is a tmpfs in every Docker container, mode 0600, and deleted 60
+seconds after the terminal starts or when the entrypoint exits.
+
+Limits, stated plainly:
+
+* The terminal, the Expert it runs, and the sidecar run as the same user
+  (`trader`) and start from the same environment. Each can read what the
+  others can, including the broker password and any secret given to the
+  sidecar. This is not a boundary between them.
+* The Expert initialises only after the terminal is logged in and the
+  chart has data. Without a broker login it never answers anything.
+
 ## License
 
 This repository is Apache-2.0. Wine is LGPL-2.1. cloudflared is Apache-2.0.

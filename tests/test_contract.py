@@ -9,6 +9,7 @@ SHELLS = (
     "scripts/install-mt4.sh",
     "scripts/healthcheck.sh",
     "scripts/smoke.sh",
+    "scripts/deploy-expert.sh",
     "infra/azure/up.sh",
     "infra/azure/down.sh",
     "infra/azure/probe.sh",

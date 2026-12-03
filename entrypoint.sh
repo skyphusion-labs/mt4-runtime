@@ -72,4 +72,67 @@ if [ -z "$terminal" ]; then
   exit 1
 fi
 printf '%s\n' "$terminal" >/var/run/mt4/terminal.path
-exec wine "$terminal"
+
+if [ -n "${MT4_EXPERT_SOURCE:-}" ]; then
+  /opt/mt4-runtime/scripts/deploy-expert.sh "$MT4_EXPERT_SOURCE" >/dev/null
+  MT4_EXPERT="${MT4_EXPERT:-$(basename "$MT4_EXPERT_SOURCE" .mq4)}"
+  export MT4_EXPERT
+fi
+
+# Unchanged when no hook is asked for: the terminal is the process.
+if [ -z "${MT4_EXPERT:-}" ] && [ -z "${MT4_LOGIN:-}" ] && [ -z "${MT4_SIDECAR:-}" ]; then
+  exec wine "$terminal"
+fi
+
+# The startup file can hold the broker password. /dev/shm is a tmpfs in
+# every Docker container, so the file never reaches the writable layer and
+# is gone when the container stops, however it stops. The trap also
+# removes it on a normal exit.
+ini=/dev/shm/mt4-start.ini
+trap 'rm -f "$ini"' EXIT
+trap 'rm -f "$ini"; exit 143' TERM INT
+
+# /portable keeps the data folder, and so MQL4/Experts, in the install
+# folder, where deploy-expert.sh put the compiled Expert.
+set -- /portable
+if [ -n "${MT4_EXPERT:-}" ] || [ -n "${MT4_LOGIN:-}" ]; then
+  python3 -m mt4runtime start-ini --out "$ini"
+  set -- "$@" "$(winepath -w "$ini")"
+fi
+
+wine "$terminal" "$@" >"$HOME/log/terminal.log" 2>&1 &
+terminal_pid=$!
+echo "$terminal_pid" >/var/run/mt4/terminal.pid
+
+# The terminal reads the startup file at launch.
+(sleep 60; rm -f "$ini") &
+
+# One optional process next to the terminal, as the same user. It shares
+# the terminal's uid and environment, so it can read anything the
+# terminal can, including the broker password. That is a limit of this
+# hook, not a boundary.
+sidecar_pid=""
+if [ -n "${MT4_SIDECAR:-}" ]; then
+  MT4_COMMON_FILES=$(python3 -m mt4runtime common-files --prefix "$WINEPREFIX" --user "${USER:-$(id -un)}")
+  mkdir -p "$MT4_COMMON_FILES"
+  export MT4_COMMON_FILES
+  "$MT4_SIDECAR" &
+  sidecar_pid=$!
+  echo "$sidecar_pid" >/var/run/mt4/sidecar.pid
+fi
+
+# Either process ending ends the container, so the restart policy brings
+# both back together.
+while kill -0 "$terminal_pid" 2>/dev/null; do
+  if [ -n "$sidecar_pid" ] && ! kill -0 "$sidecar_pid" 2>/dev/null; then
+    echo "sidecar exited" >&2
+    wineserver -k >/dev/null 2>&1 || true
+    exit 1
+  fi
+  sleep 5
+done
+echo "terminal exited" >&2
+if [ -n "$sidecar_pid" ]; then
+  kill "$sidecar_pid" 2>/dev/null || true
+fi
+exit 1
