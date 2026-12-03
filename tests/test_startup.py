@@ -151,6 +151,19 @@ def test_cli_start_ini_reads_a_password_file(tmp_path, clean_env):
     assert b"from-env" not in raw
 
 
+def test_cli_start_ini_ignores_a_password_without_a_login(tmp_path, clean_env):
+    out = tmp_path / "start.ini"
+    clean_env.setenv("MT4_PASSWORD_FILE", str(tmp_path / "not-read"))
+    clean_env.setenv("MT4_PASSWORD", "from-env")
+    clean_env.setenv("MT4_EXPERT", "MyExpert")
+    clean_env.setenv("MT4_SYMBOL", "EURUSD")
+    clean_env.setenv("MT4_PERIOD", "H1")
+    assert main(["start-ini", "--out", str(out)]) == 0
+    raw = out.read_bytes()
+    assert b"Password" not in raw
+    assert b"Login" not in raw
+
+
 def test_cli_start_ini_missing_password_file(tmp_path, clean_env, capsys):
     out = tmp_path / "start.ini"
     clean_env.setenv("MT4_LOGIN", "42")

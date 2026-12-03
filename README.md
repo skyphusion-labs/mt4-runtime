@@ -25,7 +25,7 @@ before.
 | `MT4_EXPERT_SOURCE` | Path to a mounted `.mq4`. It is copied into `MQL4/Experts` and compiled with MetaEditor under Wine. A clean compile is a fresh `.ex4` and a log that reports 0 errors; MetaEditor's exit code is ignored, because it is 1 on success and 0 on failure. |
 | `MT4_EXPERT`, `MT4_SYMBOL`, `MT4_PERIOD` | Attach that Expert to one chart at start. `MT4_EXPERT` defaults to the source's file name. |
 | `MT4_EXPERT_TRADES` | `1` lets the Expert trade. Anything else leaves Expert trading off. |
-| `MT4_LOGIN`, `MT4_SERVER`, `MT4_PASSWORD_FILE` | Log in at start. All three, or none. `MT4_PASSWORD` works too, but then the password is in the container's environment and in `docker inspect`. |
+| `MT4_LOGIN`, `MT4_SERVER`, `MT4_PASSWORD_FILE` | Log in at start. All three, or none; without `MT4_LOGIN` no password is read. `MT4_PASSWORD` works too, but then the password is in the container's environment and in `docker inspect`. |
 | `MT4_SIDECAR` | An executable run next to the terminal, with `MT4_COMMON_FILES` set to Terminal Common Files inside the Wine prefix. If either process exits, the container exits. |
 
 With any of these set, the terminal starts `/portable`, so its data

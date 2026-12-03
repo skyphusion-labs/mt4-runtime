@@ -101,6 +101,9 @@ def _password(env: "os._Environ[str]") -> str:
     environment and out of `docker inspect`. It is still readable by the
     user the terminal runs as; nothing here hides it from that user.
     """
+    if not env.get("MT4_LOGIN", ""):
+        # No login asked for: a password file mounted anyway is not used.
+        return ""
     path = env.get("MT4_PASSWORD_FILE", "")
     if path:
         with open(path, encoding="utf-8") as handle:
