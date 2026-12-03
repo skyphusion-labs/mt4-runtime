@@ -1,0 +1,29 @@
+# Overlay: run the straightedge desk next to the terminal.
+#   docker compose -f docker-compose.yml -f docker-compose.desk.yml up --build
+#
+# STRAIGHTEDGE_DIR is a straightedge checkout on this host. It is mounted
+# read-only and installed into a venv at start. It is not in the image.
+# DESK_DIR holds config.toml. The journal, lock and heartbeat are written
+# next to it, so it is read-write.
+#
+# Secrets (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, ANTHROPIC_API_KEY,
+# MT4_PASSWORD) go in desk.env, mode 0600, never in git. The terminal is
+# started with none of them; the desk never sees MT4_PASSWORD.
+services:
+  terminal:
+    env_file:
+      - path: desk.env
+        required: true
+    environment:
+      MT4_EXPERT_SOURCE: /opt/desk/src/mt4/Experts/Mt4RiskBot.mq4
+      MT4_SYMBOL: ${MT4_SYMBOL:-EURUSD}
+      MT4_PERIOD: ${MT4_PERIOD:-H1}
+      STRAIGHTEDGE_CONFIG: /home/trader/desk/config.toml
+      STRAIGHTEDGE_MODE: ${STRAIGHTEDGE_MODE:-mt4}
+    volumes:
+      - ${STRAIGHTEDGE_DIR:?set STRAIGHTEDGE_DIR to a straightedge checkout}:/opt/desk/src:ro
+      - ${DESK_DIR:-./desk}:/home/trader/desk
+      - desk-venv:/home/trader/desk-venv
+
+volumes:
+  desk-venv:

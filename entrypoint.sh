@@ -72,4 +72,58 @@ if [ -z "$terminal" ]; then
   exit 1
 fi
 printf '%s\n' "$terminal" >/var/run/mt4/terminal.path
-exec wine "$terminal"
+
+if [ -n "${MT4_EXPERT_SOURCE:-}" ]; then
+  /opt/mt4-runtime/scripts/deploy-expert.sh "$MT4_EXPERT_SOURCE" >/dev/null
+  MT4_EXPERT="${MT4_EXPERT:-$(basename "$MT4_EXPERT_SOURCE" .mq4)}"
+  export MT4_EXPERT
+fi
+
+# Old behaviour when nothing asks for a desk: the terminal is the process.
+if [ -z "${MT4_EXPERT:-}" ] && [ -z "${MT4_LOGIN:-}" ] && [ -z "${STRAIGHTEDGE_CONFIG:-}" ]; then
+  exec wine "$terminal"
+fi
+
+# /portable keeps the data folder, and so MQL4/Experts, in the install
+# folder, where deploy-expert.sh put the compiled Expert.
+ini=/var/run/mt4/start.ini
+set -- /portable
+if [ -n "${MT4_EXPERT:-}" ] || [ -n "${MT4_LOGIN:-}" ]; then
+  python3 -m mt4runtime start-ini --out "$ini"
+  set -- "$@" "$(winepath -w "$ini")"
+fi
+unset MT4_PASSWORD
+
+# The terminal gets a clean environment: no desk or chat secrets.
+env -i HOME="$HOME" USER="${USER:-trader}" PATH="$PATH" LANG="${LANG:-C.UTF-8}" \
+  DISPLAY="$DISPLAY" WINEPREFIX="$WINEPREFIX" WINEDEBUG="$WINEDEBUG" \
+  WINEDLLOVERRIDES="$WINEDLLOVERRIDES" \
+  wine "$terminal" "$@" >"$HOME/log/terminal.log" 2>&1 &
+echo $! >/var/run/mt4/terminal.pid
+
+# The startup file can hold the broker password. The terminal reads it
+# at launch, so it does not stay on disk.
+(sleep 60; rm -f "$ini") &
+
+desk_pid=""
+if [ -n "${STRAIGHTEDGE_CONFIG:-}" ]; then
+  /opt/mt4-runtime/scripts/run-desk.sh &
+  desk_pid=$!
+  echo "$desk_pid" >/var/run/mt4/desk.pid
+fi
+
+# Either process ending ends the container, so the restart policy brings
+# both back together.
+while kill -0 "$(cat /var/run/mt4/terminal.pid)" 2>/dev/null; do
+  if [ -n "$desk_pid" ] && ! kill -0 "$desk_pid" 2>/dev/null; then
+    echo "desk exited" >&2
+    wineserver -k >/dev/null 2>&1 || true
+    exit 1
+  fi
+  sleep 5
+done
+echo "terminal exited" >&2
+if [ -n "$desk_pid" ]; then
+  kill "$desk_pid" 2>/dev/null || true
+fi
+exit 1

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Optional desk mode. With `STRAIGHTEDGE_CONFIG` set and a straightedge
+checkout mounted, the container compiles the Expert with MetaEditor,
+starts the terminal `/portable` with a startup file that attaches it, and
+runs the bot against Common Files in the Wine prefix after its
+`doctor --connect` exits 0. `docker-compose.desk.yml` is the overlay.
+Without those variables the container behaves as before.
+
 ## 0.1.5
 
 `seccomp/wine.json` replaces `seccomp=unconfined`. The file is Docker's

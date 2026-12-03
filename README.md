@@ -15,6 +15,47 @@ the MetaQuotes installer report a debugger and stop. It publishes no
 ports. cloudflared starts only when
 `CLOUDFLARE_TUNNEL_TOKEN` is set, and it dials out.
 
+## Desk (straightedge)
+
+The straightedge bot and its MT4 Expert can run in this container next to
+the terminal. Neither is in the image. You mount a straightedge checkout.
+
+```sh
+cp examples/desk.env.example desk.env && chmod 600 desk.env
+mkdir -p desk && cp "$STRAIGHTEDGE_DIR/config.example.toml" desk/config.toml
+# set account.mode = "mt4" in desk/config.toml, fill desk.env
+STRAIGHTEDGE_DIR=/path/to/straightedge \
+  docker compose -f docker-compose.yml -f docker-compose.desk.yml up --build
+```
+
+At start the container:
+
+1. installs the terminal if the prefix has none (as above);
+2. copies `mt4/Experts/Mt4RiskBot.mq4` into the terminal and compiles it
+   with MetaEditor under Wine. A clean compile is a fresh `.ex4` and a
+   log that says 0 errors. MetaEditor's exit code is ignored;
+3. starts `terminal.exe /portable` with a startup file that logs in
+   (`MT4_LOGIN`, `MT4_PASSWORD`, `MT4_SERVER`) and attaches the Expert to
+   one `MT4_SYMBOL` / `MT4_PERIOD` chart with Expert trading on. The file
+   is 0600 and deleted after 60 seconds. The terminal gets no desk secrets;
+4. installs straightedge into the `desk-venv` volume, points
+   `MT4_FILES_DIR` at Common Files inside the Wine prefix, runs
+   `doctor --connect` until it exits 0 (bounded by
+   `STRAIGHTEDGE_DOCTOR_WAIT`, default 300 seconds), and only then starts
+   `run --mode mt4 --loop`.
+
+The Expert initialises only once the terminal is logged in to a broker
+and the chart has data. Without a login, `doctor --connect` times out.
+
+If the terminal or the desk exits, the container exits and restarts both.
+The bot's own gates stay in force: paper is its default,
+`--i-accept-risk` is never passed, and a real account still needs
+`/live on I-ACCEPT-RISK` in the locked chat.
+
+straightedge's own docs say live MT4 runs on a Windows host. This is the
+Wine path its `mt4/README.md` mentions; it is not the supported product
+deployment until it has run a demo account end to end.
+
 ## License
 
 This repository is Apache-2.0. Wine is LGPL-2.1. cloudflared is Apache-2.0.
