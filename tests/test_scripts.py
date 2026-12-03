@@ -3,6 +3,7 @@
 
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -109,16 +110,63 @@ def test_missing_source_fails(prefix):
     assert "missing" in result.stderr
 
 
-def test_entrypoint_trap_removes_the_startup_file(tmp_path):
-    """The trap lines from entrypoint.sh, run as written, on each exit path."""
-    entry = (ROOT / "entrypoint.sh").read_text().splitlines()
-    traps = [line for line in entry if line.startswith("trap ")]
-    assert len(traps) == 2
-    assert any(line.startswith("ini=/dev/shm/") for line in entry)
-    for ending, code in (("exit 1", 1), ("kill -TERM $$; sleep 5", 143)):
-        ini = tmp_path / f"start-{code}.ini"
-        ini.write_text("Password=x\n")
-        script = f'ini="{ini}"\n' + "\n".join(traps) + f"\n{ending}\n"
-        result = subprocess.run(["sh", "-c", script], check=False, timeout=10)
-        assert result.returncode == code
-        assert not ini.exists()
+def test_a_spaced_name_is_refused_before_metaeditor_runs(prefix, tmp_path):
+    spaced = prefix["src"].with_name("My Expert.mq4")
+    spaced.write_text("// expert\n")
+    result = run_deploy(prefix, "ok", src=spaced)
+    assert result.returncode == 1
+    assert "space" in result.stderr
+    assert not (prefix["root"] / "args").exists()
+
+
+def _stop_block():
+    text = (ROOT / "entrypoint.sh").read_text()
+    return text[text.index("# stop-begin") : text.index("# stop-end")]
+
+
+STUB = """#!/bin/sh
+echo "$(basename "$0") $*" >> "$STUB_LOG"
+"""
+
+
+def _stubs(tmp_path):
+    bin_dir = tmp_path / "stub-bin"
+    bin_dir.mkdir()
+    for name in ("wineboot", "wineserver"):
+        path = bin_dir / name
+        path.write_text(STUB)
+        path.chmod(0o755)
+    return bin_dir
+
+
+def test_normal_exit_removes_the_startup_file(tmp_path):
+    ini = tmp_path / "start.ini"
+    ini.write_text("Password=x\n")
+    script = _stop_block() + f'\nini="{ini}"\nexit 1\n'
+    result = subprocess.run(["sh", "-c", script], check=False, timeout=10)
+    assert result.returncode == 1
+    assert not ini.exists()
+
+
+def test_stop_signal_ends_wine_and_the_sidecar(tmp_path):
+    ini = tmp_path / "start.ini"
+    ini.write_text("Password=x\n")
+    log = tmp_path / "stub.log"
+    marker = tmp_path / "sidecar-alive"
+    env = dict(os.environ)
+    env.update(PATH=f"{_stubs(tmp_path)}{os.pathsep}{env['PATH']}", STUB_LOG=str(log))
+    script = (
+        _stop_block()
+        + f'\nini="{ini}"\n'
+        + f'(trap "exit 0" TERM; while :; do touch "{marker}"; sleep 0.1; done) &\n'
+        + "sidecar_pid=$!\n"
+        + "sleep 0.3\nkill -TERM $$\nsleep 5\n"
+    )
+    result = subprocess.run(["sh", "-c", script], env=env, check=False, timeout=10)
+    assert result.returncode == 143
+    assert not ini.exists()
+    calls = log.read_text().splitlines()
+    assert calls == ["wineboot --end-session", "wineserver -k"]
+    marker.unlink()
+    time.sleep(0.5)
+    assert not marker.exists(), "sidecar still running"

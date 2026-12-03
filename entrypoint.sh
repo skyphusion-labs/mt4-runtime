@@ -89,8 +89,22 @@ fi
 # is gone when the container stops, however it stops. The trap also
 # removes it on a normal exit.
 ini=/dev/shm/mt4-start.ini
+sidecar_pid=""
+# stop-begin
+# docker stop signals only this shell (tini forwards to it). Pass it on:
+# stop the sidecar, end the Wine session so the terminal gets its
+# shutdown messages and can save, then take the wineserver down.
+stop() {
+  rm -f "$ini"
+  if [ -n "$sidecar_pid" ]; then
+    kill "$sidecar_pid" 2>/dev/null || true
+  fi
+  timeout 8 wineboot --end-session >/dev/null 2>&1 || true
+  wineserver -k >/dev/null 2>&1 || true
+}
 trap 'rm -f "$ini"' EXIT
-trap 'rm -f "$ini"; exit 143' TERM INT
+trap 'stop; exit 143' TERM INT
+# stop-end
 
 # /portable keeps the data folder, and so MQL4/Experts, in the install
 # folder, where deploy-expert.sh put the compiled Expert.
@@ -111,7 +125,6 @@ echo "$terminal_pid" >/var/run/mt4/terminal.pid
 # the terminal's uid and environment, so it can read anything the
 # terminal can, including the broker password. That is a limit of this
 # hook, not a boundary.
-sidecar_pid=""
 if [ -n "${MT4_SIDECAR:-}" ]; then
   MT4_COMMON_FILES=$(python3 -m mt4runtime common-files --prefix "$WINEPREFIX" --user "${USER:-$(id -un)}")
   mkdir -p "$MT4_COMMON_FILES"

@@ -23,6 +23,14 @@ if [ ! -f "$editor" ]; then
 fi
 
 name=$(basename "$src" .mq4)
+# MetaEditor splits its own command line on spaces, so a spaced name
+# cannot be compiled from here. Attaching a prebuilt one still works.
+case "$name" in
+  *" "*)
+    echo "expert file name '$name' has a space; rename it to compile it" >&2
+    exit 1
+    ;;
+esac
 experts="$install_dir/MQL4/Experts"
 mkdir -p "$experts"
 cp "$src" "$experts/$name.mq4"
