@@ -141,9 +141,11 @@ def _start_ini(out: str) -> int:
     except FileNotFoundError:
         pass
     fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    # On the descriptor, not the path: the umask may have narrowed the
+    # mode, and the path is not looked up again.
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w", newline="\r\n") as handle:
         handle.write(text)
-    os.chmod(out, 0o600)
     return 0
 
 

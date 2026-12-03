@@ -228,7 +228,9 @@ def test_trading_without_an_expert_refuses():
     assert _checks({"MT4_EXPERT_TRADES": "1", "MT4_EXPERT": "MyExpert"}).returncode == 0
 
 
-@pytest.mark.parametrize("ttl", ["0", "5", "abc", "1.5", "-60", "60s"])
+@pytest.mark.parametrize(
+    "ttl", ["0", "5", "abc", "1.5", "-60", "60s", "3601", "99999", "1" * 20]
+)
 def test_a_bad_startup_file_ttl_refuses(ttl):
     result = _checks({"MT4_STARTUP_FILE_TTL": ttl})
     assert result.returncode == 2
@@ -238,6 +240,8 @@ def test_a_bad_startup_file_ttl_refuses(ttl):
 def test_a_good_ttl_passes():
     assert _checks({}).returncode == 0
     assert _checks({"MT4_STARTUP_FILE_TTL": "120"}).returncode == 0
+    assert _checks({"MT4_STARTUP_FILE_TTL": "10"}).returncode == 0
+    assert _checks({"MT4_STARTUP_FILE_TTL": "3600"}).returncode == 0
     # Empty is unset: the default of 60.
     assert _checks({"MT4_STARTUP_FILE_TTL": ""}).returncode == 0
 
@@ -274,3 +278,123 @@ def test_a_failed_winepath_stops_before_the_terminal(tmp_path, winepath):
     assert "TERMINAL-WOULD-START" not in result.stdout
     # The file was still written, with Experts off, before winepath ran.
     assert "ExpertsTrades=false" in ini.read_text()
+
+
+# The tail of the entrypoint, from the checks to the end, against stub
+# Wine tools: what the terminal and the sidecar are given, and what runs
+# when the terminal exits on its own.
+TAIL_WINE = """#!/bin/sh
+{
+  echo "args $*"
+  echo "password ${MT4_PASSWORD-UNSET}"
+} >> "$TAIL_LOG"
+sleep 0.5
+"""
+TAIL_SIDECAR = """#!/bin/sh
+echo "sidecar password ${MT4_PASSWORD-UNSET}" >> "$TAIL_LOG"
+trap 'exit 0' TERM
+while :; do sleep 0.1; done
+"""
+
+
+def _run_tail(tmp_path, extra_env):
+    text = (ROOT / "entrypoint.sh").read_text()
+    tail = text[text.index("# checks-begin") :]
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    tail = tail.replace("/var/run/mt4", str(run_dir))
+    tail = tail.replace("ini=/dev/shm/mt4-start.ini", f'ini="{tmp_path}/start.ini"')
+    bin_dir = _stubs(tmp_path)
+    for name, body in (("wine", TAIL_WINE), ("winepath", '#!/bin/sh\necho "Z:$2"\n')):
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    sidecar = tmp_path / "sidecar"
+    sidecar.write_text(TAIL_SIDECAR)
+    sidecar.chmod(0o755)
+    home = tmp_path / "home"
+    (home / "log").mkdir(parents=True)
+    log = tmp_path / "tail.log"
+    env = dict(os.environ)
+    for key in list(env):
+        if key.startswith("MT4_"):
+            del env[key]
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        PYTHONPATH=str(ROOT),
+        HOME=str(home),
+        WINEPREFIX=str(tmp_path / "prefix"),
+        STUB_LOG=str(log),
+        TAIL_LOG=str(log),
+        MT4_SIDECAR=str(sidecar),
+        MT4_SIDECAR_STOP_WAIT="1",
+    )
+    env.update(extra_env)
+    script = 'set -eu\nterminal="C:/terminal.exe"\n' + tail
+    # The TTL timer and the sidecar outlive the shell, as the container's
+    # teardown would not let them: files, not pipes, then kill the group.
+    out, err = tmp_path / "out", tmp_path / "err"
+    with out.open("w") as o, err.open("w") as e:
+        proc = subprocess.Popen(
+            ["sh", "-c", script], env=env, stdout=o, stderr=e, start_new_session=True
+        )
+        code = proc.wait(timeout=30)
+    try:
+        os.killpg(proc.pid, 9)
+    except ProcessLookupError:
+        pass
+    result = subprocess.CompletedProcess(proc.args, code, out.read_text(), err.read_text())
+    return result, log.read_text().splitlines()
+
+
+def test_the_password_is_unset_before_the_terminal_and_the_sidecar(tmp_path):
+    result, calls = _run_tail(
+        tmp_path, {"MT4_LOGIN": "123", "MT4_PASSWORD": "secret", "MT4_SERVER": "Demo"}
+    )
+    assert result.returncode == 1, result.stderr
+    assert "password UNSET" in calls
+    assert "sidecar password UNSET" in calls
+    assert not any("secret" in call for call in calls)
+    assert not (tmp_path / "start.ini").exists()
+
+
+def test_a_terminal_that_exits_runs_the_stop(tmp_path):
+    result, calls = _run_tail(tmp_path, {})
+    assert result.returncode == 1
+    assert "terminal exited" in result.stderr
+    assert "wineboot --end-session" in calls
+    assert calls[-1] == "wineserver -k"
+
+
+def test_root_hands_over_as_trader(tmp_path):
+    text = (ROOT / "entrypoint.sh").read_text()
+    block = text[text.index("# root-begin") : text.index("# root-end")]
+    block = block.replace("/var/run/mt4", str(tmp_path / "run"))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stubs = {
+        "id": "#!/bin/sh\necho 0\n",
+        "chown": "#!/bin/sh\nexit 0\n",
+        "runuser": '#!/bin/sh\necho "USER=$USER LOGNAME=$LOGNAME $*"\n',
+    }
+    for name, body in stubs.items():
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    env = dict(os.environ)
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        USER="root",
+        LOGNAME="root",
+        HOME=str(tmp_path / "home"),
+        WINEPREFIX=str(tmp_path / "prefix"),
+    )
+    result = subprocess.run(
+        ["sh", "-c", "set -eu\n" + block + "\necho NOT-HANDED-OVER\n"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("USER=trader LOGNAME=trader ")
+    assert "-u trader" in result.stdout
+    assert "NOT-HANDED-OVER" not in result.stdout

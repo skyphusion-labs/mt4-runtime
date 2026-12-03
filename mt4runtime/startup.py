@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 
 PERIODS = frozenset({"M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "MN1"})
 _SYMBOL = re.compile(r"^[A-Za-z0-9._#-]{1,32}$")
@@ -47,8 +48,10 @@ def common_files_dir(prefix: str, user: str) -> str:
 
 def _value(name: str, text: str) -> str:
     # Any control character, not just line breaks: a reader that takes
-    # Ctrl-Z as end of file would drop every line after this one.
-    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+    # Ctrl-Z as end of file would drop every line after this one. Cc is
+    # C0, DEL and C1 (NEL among them); Zl and Zp are U+2028 and U+2029,
+    # which some readers also end a line at.
+    if any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in text):
         raise StartupConfigError(f"{name} must not contain control characters")
     return text
 

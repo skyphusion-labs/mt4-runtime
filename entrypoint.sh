@@ -10,6 +10,7 @@ export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
 export HOME="${HOME:-/home/trader}"
 
+# root-begin
 if [ "$(id -u)" -eq 0 ]; then
   mkdir -p "$WINEPREFIX" "$HOME/log" /var/run/mt4
   chown -R trader:trader "$WINEPREFIX" "$HOME" /var/run/mt4
@@ -18,6 +19,7 @@ if [ "$(id -u)" -eq 0 ]; then
   export USER=trader LOGNAME=trader
   exec runuser --preserve-environment -u trader -- "$0" "$@"
 fi
+# root-end
 
 mkdir -p "$HOME/log" /var/run/mt4
 
@@ -95,8 +97,9 @@ case "$ttl" in
     exit 2
     ;;
 esac
-if [ "$ttl" -lt 10 ]; then
-  echo "MT4_STARTUP_FILE_TTL must be at least 10 seconds" >&2
+# The length check first: a 20-digit value is out of range for -gt.
+if [ "${#ttl}" -gt 4 ] || [ "$ttl" -lt 10 ] || [ "$ttl" -gt 3600 ]; then
+  echo "MT4_STARTUP_FILE_TTL must be 10 to 3600 seconds" >&2
   exit 2
 fi
 if [ -n "${MT4_SIDECAR:-}" ] && { [ ! -f "$MT4_SIDECAR" ] || [ ! -x "$MT4_SIDECAR" ]; }; then

@@ -115,6 +115,11 @@ def test_start_ini_experts_lines_come_before_the_password():
         {"login": "123", "password": "p\x0b", "server": "s"},
         {"login": "123", "password": "p\t", "server": "s"},
         {"login": "123", "password": "p\x7f", "server": "s"},
+        # C1 controls and the Unicode line and paragraph separators
+        {"login": "123", "password": "p\x85", "server": "s"},
+        {"login": "123", "password": "p\x9b", "server": "s"},
+        {"login": "123", "password": "p\u2028", "server": "s"},
+        {"login": "123", "password": "p\u2029", "server": "s"},
     ],
 )
 def test_start_ini_refuses(kwargs):

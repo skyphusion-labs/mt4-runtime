@@ -13,7 +13,10 @@ process next to the terminal with `MT4_COMMON_FILES` set; on stop it
 gets SIGTERM and a bounded wait. Bad settings are refused before the
 terminal starts. The terminal and the sidecar share one user and are not
 isolated from each other. Without these variables the container behaves
-as before.
+as before. Measured under Wine: the startup file's Experts-off lines win
+over a profile saved with trading on; an Expert left on another chart in
+the profile loads under the same switches; and the first start without
+hooks copies the install folder's settings, so it inherits them.
 
 ## 0.1.5
 
