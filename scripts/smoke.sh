@@ -9,6 +9,9 @@ command -v x11vnc
 command -v websockify
 test -f /opt/novnc/vnc.html
 test -f /opt/novnc/defaults.json
+test -f /opt/novnc/mandatory.json
+test -f /opt/novnc/docs/LICENSE.MPL-2.0
+test -f /opt/novnc/app/index.html
 wine --version
 cloudflared --version
 git --version

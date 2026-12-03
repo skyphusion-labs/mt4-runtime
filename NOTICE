@@ -9,13 +9,27 @@ Third-party components installed into the image at build time:
   https://www.winehq.org/
 - cloudflared 2026.10.7. Apache License 2.0.
   https://github.com/cloudflare/cloudflared
-- x11vnc, from the Ubuntu packages. GPL-2.0.
+- x11vnc, from the Ubuntu packages. GPL-2.0-or-later.
   https://github.com/LibVNC/x11vnc
 - websockify, from the Ubuntu packages (python3-websockify). LGPL-3.0.
   https://github.com/novnc/websockify
-- noVNC v1.6.0, cloned at commit a8dfd6a3ea3c74244f5ebdaa5a7f1023007a7820.
-  MPL-2.0. Its LICENSE.txt is copied to /opt/novnc.
+- noVNC v1.6.0, cloned at commit a8dfd6a3ea3c74244f5ebdaa5a7f1023007a7820,
+  unchanged. Kept as separate files in /opt/novnc. Its LICENSE.txt names:
+  MPL-2.0 (most of noVNC); BSD-2-Clause (vnc.html and the CSS); SIL OFL
+  1.1 (the Orbitron font); CC BY-SA 3.0 (app/images); a BSD-style licence
+  (core/des.js); MIT (vendor/pako). LICENSE.txt and the licence texts in
+  docs/LICENSE.* are copied to /opt/novnc.
   https://github.com/novnc/noVNC
+
+Wine, x11vnc and websockify are installed unchanged, as binaries, from
+the WineHQ and Ubuntu 24.04 package archives, like the rest of the Ubuntu
+base. The exact versions are in the image (`dpkg -l`). Their copyright
+files are kept in /usr/share/doc/*/copyright. Source is in the same
+archives: `apt-get source <package>` against Ubuntu noble, and
+https://dl.winehq.org/wine-builds/ for Wine.
+
+The image label org.opencontainers.image.licenses="Apache-2.0" describes
+this repository's own files only, not the third-party programs above.
 
 MetaTrader 4 is not included in this repository or in the image. The
 operator downloads the installer from MetaQuotes at container start.

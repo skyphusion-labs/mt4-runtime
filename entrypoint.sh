@@ -33,6 +33,31 @@ case "${MT4_VNC:-off}" in
     exit 2
     ;;
 esac
+# websockify does not check Origin and x11vnc asks for no password, so
+# without this any page the viewer's browser opens could drive the socket
+# with the Access cookie. MT4_VNC_ORIGIN is the allowed origins, separated
+# by spaces, each exactly https://host or https://host:port.
+if [ "${MT4_VNC:-off}" != "off" ]; then
+  if [ -z "$(printf '%s' "${MT4_VNC_ORIGIN:-}" | tr -d ' ')" ]; then
+    echo "MT4_VNC needs MT4_VNC_ORIGIN, the https origin of the viewer page" >&2
+    exit 2
+  fi
+  set -f
+  for origin in $MT4_VNC_ORIGIN; do
+    host=${origin#https://}
+    case "$origin" in
+      https://*) ;;
+      *) host="" ;;
+    esac
+    case "$host" in
+      '' | :* | *[!A-Za-z0-9.:-]* | *:*:* | *:)
+        echo "MT4_VNC_ORIGIN $origin is not https://host or https://host:port" >&2
+        exit 2
+        ;;
+    esac
+  done
+  set +f
+fi
 # vnc-check-end
 
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp >"$HOME/log/xvfb.log" 2>&1 &
@@ -64,7 +89,7 @@ echo $! >/var/run/mt4/openbox.pid
 # route, and whatever guards that route (Cloudflare Access) is the only
 # gate. Each viewer runs in a loop, so a crash brings it back and never
 # takes the terminal down with it. control: 5900, web 6080.
-# view (x11vnc -viewonly): 5901, web 6081.
+# view (x11vnc -viewonly -nosel: no input, no clipboard): 5901, web 6081.
 # The loop writes the x11vnc and websockify pids to vnc-<name>.pid on
 # every start, so the healthcheck sees the viewer, not the loop. A viewer
 # that keeps failing backs off from 2 to 60 seconds, and a log over 1 MB
@@ -82,13 +107,14 @@ start_vnc() {
       vnc_log_cap "$HOME/log/x11vnc-$1.log"
       vnc_log_cap "$HOME/log/novnc-$1.log"
       vnc_log_cap "$HOME/log/vnc.log"
-      # $4 is either empty or -viewonly, and must split.
+      # $4 is a constant, empty or "-viewonly -nosel", and must split.
       # shellcheck disable=SC2086
       x11vnc -display "$DISPLAY" -localhost -rfbport "$2" -shared -forever \
         -nopw -quiet $4 >>"$HOME/log/x11vnc-$1.log" 2>&1 &
       vnc=$!
-      websockify --web /opt/novnc "127.0.0.1:$3" "127.0.0.1:$2" \
-        >>"$HOME/log/novnc-$1.log" 2>&1 &
+      websockify --web /opt/novnc \
+        --auth-plugin ExpectOrigin --auth-source "$MT4_VNC_ORIGIN" \
+        "127.0.0.1:$3" "127.0.0.1:$2" >>"$HOME/log/novnc-$1.log" 2>&1 &
       web=$!
       echo "$vnc $web" >"/var/run/mt4/vnc-$1.pid"
       started=$(date +%s)
@@ -113,10 +139,10 @@ start_vnc() {
 }
 case "${MT4_VNC:-off}" in
   control) start_vnc control 5900 6080 "" ;;
-  view) start_vnc view 5901 6081 -viewonly ;;
+  view) start_vnc view 5901 6081 "-viewonly -nosel" ;;
   both)
     start_vnc control 5900 6080 ""
-    start_vnc view 5901 6081 -viewonly
+    start_vnc view 5901 6081 "-viewonly -nosel"
     ;;
 esac
 # vnc-end
@@ -190,6 +216,15 @@ if [ -n "${MT4_SIDECAR:-}" ]; then
   old_ifs=$IFS
   IFS=:
   for sidecar in $MT4_SIDECAR; do
+    # A bare name is checked here as a file in this folder but run from
+    # PATH, so the two could differ. Only absolute paths.
+    case "$sidecar" in
+      /*) ;;
+      *)
+        echo "MT4_SIDECAR $sidecar is not an absolute path" >&2
+        exit 2
+        ;;
+    esac
     if [ ! -f "$sidecar" ] || [ ! -x "$sidecar" ]; then
       echo "MT4_SIDECAR $sidecar is not an executable file" >&2
       exit 2
@@ -218,7 +253,11 @@ sidecar_pids=""
 # TERM the sidecar, end the Wine session so the terminal gets its shutdown
 # messages and can save, give the sidecar a bounded time to finish, then
 # take the wineserver down. All of it fits Docker's 10 s default.
+# A stop can arrive while IFS is something else; split the pids on spaces.
+default_ifs=$(printf ' \t\nx')
+default_ifs=${default_ifs%x}
 any_sidecar_alive() {
+  IFS=$default_ifs
   for pid in $sidecar_pids; do
     if kill -0 "$pid" 2>/dev/null; then
       return 0
@@ -227,6 +266,7 @@ any_sidecar_alive() {
   return 1
 }
 stop() {
+  IFS=$default_ifs
   rm -f "$ini"
   for pid in $sidecar_pids; do
     kill -TERM "$pid" 2>/dev/null || true
@@ -279,18 +319,19 @@ if [ -n "${MT4_SIDECAR:-}" ]; then
   mkdir -p "$MT4_COMMON_FILES"
   export MT4_COMMON_FILES
   : >/var/run/mt4/sidecar.pid
+  # Split once into the positional parameters (the terminal already has
+  # its arguments), so IFS is the default whenever a stop can run.
   set -f
-  old_ifs=$IFS
   IFS=:
-  for sidecar in $MT4_SIDECAR; do
-    IFS=$old_ifs
+  # shellcheck disable=SC2086
+  set -- $MT4_SIDECAR
+  IFS=$default_ifs
+  set +f
+  for sidecar in "$@"; do
     "$sidecar" &
     sidecar_pids="$sidecar_pids $!"
     echo "$!" >>/var/run/mt4/sidecar.pid
-    IFS=:
   done
-  IFS=$old_ifs
-  set +f
 fi
 
 # Any of these processes ending ends the container, so the restart policy

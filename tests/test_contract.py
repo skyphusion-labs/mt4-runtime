@@ -8,6 +8,7 @@ SHELLS = (
     "entrypoint.sh",
     "scripts/install-mt4.sh",
     "scripts/healthcheck.sh",
+    "scripts/viewercheck.sh",
     "scripts/smoke.sh",
     "scripts/deploy-expert.sh",
     "infra/azure/up.sh",
@@ -64,6 +65,10 @@ def test_novnc_is_pinned_to_a_commit_and_the_viewer_is_installed():
         assert package in dockerfile
     # The node toolchain the distro novnc package pulls in is not wanted.
     assert "nodejs" not in dockerfile
+    # The socket stays on the page's own origin; licence texts ship.
+    assert '{"host": "", "port": "", "path": "websockify"' in dockerfile
+    assert "/opt/novnc/mandatory.json" in dockerfile
+    assert "cp /tmp/novnc/docs/LICENSE.* /opt/novnc/docs/" in dockerfile
 
 
 def test_seccomp_profile_allows_what_wine_needs():

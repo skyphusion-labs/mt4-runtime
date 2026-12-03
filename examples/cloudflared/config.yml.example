@@ -2,8 +2,10 @@
 # read this file. Do not commit a credentials file. With a token, set the
 # same routes as public hostnames on the tunnel in the dashboard.
 #
-# Every hostname here needs its own Cloudflare Access application. The
-# services behind them ask for no password of their own.
+# Every hostname here needs its own Cloudflare Access application, with its
+# cookie set to SameSite Strict. The services behind them ask for no
+# password of their own. MT4_VNC_ORIGIN lists the two terminal hostnames
+# as https origins.
 tunnel: example
 credentials-file: /home/trader/.cloudflared/example.json
 

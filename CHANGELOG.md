@@ -26,7 +26,16 @@ Cloudflare Access is the only way in. A viewer that exits restarts on
 its own, backing off to 60 s, and never stops the terminal; its logs are
 capped at 1 MB. The healthcheck checks the viewer processes, not the
 restart loop. noVNC v1.6.0 is pinned by commit.
-`MT4_SIDECAR` now takes several executables joined by `:`; any one
+`MT4_VNC_ORIGIN` is required with any viewer and is passed to
+websockify's `ExpectOrigin` plugin: a WebSocket from any other Origin, or
+none, gets 403 (measured), so another site cannot drive the terminal with
+the operator's Access cookie. `mandatory.json` pins the page's socket to
+its own origin. The view viewer runs with `-nosel`. noVNC subfolders no
+longer list. Viewer health moved out of the container healthcheck into
+`scripts/viewercheck.sh`. noVNC's licence texts ship in the image and
+NOTICE names all of its licences and where the GPL and LGPL sources are.
+`MT4_SIDECAR` now takes several executables joined by `:`, each an
+absolute path; any one
 exiting gives the others the same bounded stop and ends the container.
 A sidecar exiting now runs that stop (TERM to the rest, end the Wine
 session) where it used to kill the wineserver at once.
