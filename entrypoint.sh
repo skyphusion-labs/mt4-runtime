@@ -65,10 +65,23 @@ echo $! >/var/run/mt4/openbox.pid
 # gate. Each viewer runs in a loop, so a crash brings it back and never
 # takes the terminal down with it. control: 5900, web 6080.
 # view (x11vnc -viewonly): 5901, web 6081.
+# The loop writes the x11vnc and websockify pids to vnc-<name>.pid on
+# every start, so the healthcheck sees the viewer, not the loop. A viewer
+# that keeps failing backs off from 2 to 60 seconds, and a log over 1 MB
+# is emptied before the next start.
 rm -f /var/run/mt4/vnc-*.pid
+vnc_log_cap() {
+  if [ -f "$1" ] && [ "$(wc -c <"$1")" -gt 1048576 ]; then
+    : >"$1"
+  fi
+}
 start_vnc() {
   (
+    delay=2
     while :; do
+      vnc_log_cap "$HOME/log/x11vnc-$1.log"
+      vnc_log_cap "$HOME/log/novnc-$1.log"
+      vnc_log_cap "$HOME/log/vnc.log"
       # $4 is either empty or -viewonly, and must split.
       # shellcheck disable=SC2086
       x11vnc -display "$DISPLAY" -localhost -rfbport "$2" -shared -forever \
@@ -77,17 +90,26 @@ start_vnc() {
       websockify --web /opt/novnc "127.0.0.1:$3" "127.0.0.1:$2" \
         >>"$HOME/log/novnc-$1.log" 2>&1 &
       web=$!
+      echo "$vnc $web" >"/var/run/mt4/vnc-$1.pid"
+      started=$(date +%s)
       # Whichever ends first, restart the pair.
       while kill -0 "$vnc" 2>/dev/null && kill -0 "$web" 2>/dev/null; do
         sleep 2
       done
       kill "$vnc" "$web" 2>/dev/null || true
       wait "$vnc" "$web" 2>/dev/null || true
-      echo "viewer $1 restarting" >>"$HOME/log/vnc.log"
-      sleep 2
+      # A pair that ran a minute was healthy: start the back-off again.
+      if [ $(($(date +%s) - started)) -ge 60 ]; then
+        delay=2
+      fi
+      echo "viewer $1 restarting in ${delay}s" >>"$HOME/log/vnc.log"
+      sleep "$delay"
+      delay=$((delay * 2))
+      if [ "$delay" -gt 60 ]; then
+        delay=60
+      fi
     done
   ) &
-  echo $! >"/var/run/mt4/vnc-$1.pid"
 }
 case "${MT4_VNC:-off}" in
   control) start_vnc control 5900 6080 "" ;;

@@ -23,7 +23,9 @@ display in a browser through noVNC: control on `127.0.0.1:6080`, view
 only on `127.0.0.1:6081` (x11vnc `-viewonly`, measured to drop input).
 Both bind loopback only with no password; a cloudflared route behind
 Cloudflare Access is the only way in. A viewer that exits restarts on
-its own and never stops the terminal. noVNC v1.6.0 is pinned by commit.
+its own, backing off to 60 s, and never stops the terminal; its logs are
+capped at 1 MB. The healthcheck checks the viewer processes, not the
+restart loop. noVNC v1.6.0 is pinned by commit.
 `MT4_SIDECAR` now takes several executables joined by `:`; any one
 exiting gives the others the same bounded stop and ends the container.
 A sidecar exiting now runs that stop (TERM to the rest, end the Wine

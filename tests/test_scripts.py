@@ -494,6 +494,9 @@ def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
         pass
     pids = sorted(p.name for p in run_dir.glob("vnc-*.pid"))
     assert pids == [f"vnc-{name}.pid" for name in expected]
+    for name in expected:
+        # The viewer's two processes, not the loop.
+        assert len((run_dir / f"vnc-{name}.pid").read_text().split()) == 2
     calls = log.read_text().splitlines() if log.exists() else []
     vnc = sorted(c for c in calls if c.startswith("x11vnc "))
     web = sorted(c for c in calls if c.startswith("websockify "))
@@ -545,3 +548,57 @@ def test_root_hands_over_as_trader(tmp_path):
     assert result.stdout.startswith("USER=trader LOGNAME=trader ")
     assert "-u trader" in result.stdout
     assert "NOT-HANDED-OVER" not in result.stdout
+
+
+def _healthcheck(tmp_path, vnc_pids):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "xvfb.pid").write_text(f"{os.getpid()}\n")
+    if vnc_pids is not None:
+        (run_dir / "vnc-control.pid").write_text(vnc_pids)
+    text = (ROOT / "scripts" / "healthcheck.sh").read_text()
+    text = text.replace("/var/run/mt4", str(run_dir))
+    return subprocess.run(["sh", "-c", text], capture_output=True, text=True, check=False)
+
+
+def test_healthcheck_checks_the_viewer_processes(tmp_path):
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    live = os.getpid()
+    assert _healthcheck(tmp_path / "a", None).returncode == 0
+    assert _healthcheck(tmp_path / "b", f"{live} {live}\n").returncode == 0
+    # One of the two down (websockify here) is unhealthy.
+    assert _healthcheck(tmp_path / "c", f"{live} {dead.pid}\n").returncode != 0
+
+
+def test_a_viewer_that_keeps_failing_backs_off_and_caps_its_log(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    block = _block("vnc").replace("/var/run/mt4", str(run_dir))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "x11vnc").write_text("#!/bin/sh\nexit 1\n")
+    (bin_dir / "websockify").write_text("#!/bin/sh\nsleep 30\n")
+    for name in ("x11vnc", "websockify"):
+        (bin_dir / name).chmod(0o755)
+    home = tmp_path / "home"
+    (home / "log").mkdir(parents=True)
+    big = home / "log" / "x11vnc-control.log"
+    big.write_bytes(b"x" * (1048576 + 1))
+    env = dict(os.environ)
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}", HOME=str(home), DISPLAY=":99", MT4_VNC="control"
+    )
+    proc = subprocess.Popen(
+        ["sh", "-c", "set -eu\n" + block + "\nsleep 9\n"], env=env, start_new_session=True
+    )
+    assert proc.wait(timeout=20) == 0
+    try:
+        os.killpg(proc.pid, 9)
+    except ProcessLookupError:
+        pass
+    restarts = (home / "log" / "vnc.log").read_text().splitlines()
+    assert restarts[:2] == ["viewer control restarting in 2s", "viewer control restarting in 4s"]
+    # 2 + 4 seconds of waiting in 9: three starts at most, not four or more.
+    assert len(restarts) <= 3
+    assert big.stat().st_size < 1048576

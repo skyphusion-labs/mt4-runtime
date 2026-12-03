@@ -112,13 +112,29 @@ publishes no ports, so the only way in from outside is a cloudflared
 route to 6080 or 6081, and whatever guards that route is the only gate.
 Put each route behind its own Cloudflare Access application. A route
 with no Access policy hands the terminal to anyone with the hostname.
+
+`control` is full control of a logged-in terminal. Whoever reaches 6080
+can turn AutoTrading on by hand and place orders, past
+`MT4_EXPERT_TRADES` and past any check a sidecar makes. Give that route
+the tightest Access policy you have, and give everyone else `view`.
+
+Loopback is shared by everything in the container's network namespace:
+the terminal, its Experts and every sidecar, and on Azure Container
+Instances every container in the same container group. Any of them can
+reach 5900 with no password. Inside this container that is the same user
+already, so it is not a new boundary; an ACI group is wider. Keep other
+containers out of the group, or leave `MT4_VNC` off.
 Separate Access apps for 6080 and 6081 let one person drive while
 another only watches. See `examples/cloudflared/config.yml.example`.
 
 Each viewer restarts on its own if x11vnc or websockify exits; it does
-not stop the terminal or the container. Restarts are logged in
-`~/log/vnc.log`. The healthcheck fails while a viewer that was asked for
-is not running.
+not stop the terminal or the container. A viewer that keeps failing
+waits 2, 4, 8 and so on up to 60 seconds between starts, back to 2 after
+a start that lasted a minute. Restarts are logged in `~/log/vnc.log`.
+Each viewer log is emptied before a start once it passes 1 MB. The
+healthcheck checks the x11vnc and websockify processes of the latest
+start, so it fails while a viewer that was asked for is down, including
+between restarts.
 
 noVNC is v1.6.0, cloned at build and checked against its commit. It is
 MPL-2.0; its `LICENSE.txt` is in `/opt/novnc`.
