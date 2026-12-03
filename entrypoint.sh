@@ -99,7 +99,7 @@ if [ "$ttl" -lt 10 ]; then
   echo "MT4_STARTUP_FILE_TTL must be at least 10 seconds" >&2
   exit 2
 fi
-if [ -n "${MT4_SIDECAR:-}" ] && [ ! -x "$MT4_SIDECAR" ]; then
+if [ -n "${MT4_SIDECAR:-}" ] && { [ ! -f "$MT4_SIDECAR" ] || [ ! -x "$MT4_SIDECAR" ]; }; then
   echo "MT4_SIDECAR $MT4_SIDECAR is not an executable file" >&2
   exit 2
 fi

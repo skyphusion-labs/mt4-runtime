@@ -249,6 +249,10 @@ def test_a_sidecar_that_is_not_executable_refuses_before_the_terminal(tmp_path):
     assert result.returncode == 2
     assert "not an executable" in result.stderr
     assert _checks({"MT4_SIDECAR": str(tmp_path / "missing")}).returncode == 2
+    # A directory is searchable, so -x alone would pass it.
+    folder = tmp_path / "sidecar.d"
+    folder.mkdir()
+    assert _checks({"MT4_SIDECAR": str(folder)}).returncode == 2
     plain.chmod(0o755)
     assert _checks({"MT4_SIDECAR": str(plain)}).returncode == 0
 
