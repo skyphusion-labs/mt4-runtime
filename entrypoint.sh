@@ -48,12 +48,12 @@ if [ -n "${MT4_VNC_ORIGIN:-}" ]; then
   exit 2
 fi
 check_origins() {
-  if [ -z "$(printf '%s' "$2" | tr -d ' ')" ]; then
-    echo "MT4_VNC=${MT4_VNC} needs $1, the https origin of that viewer's page" >&2
-    exit 2
-  fi
+  # Counted in the loop, which splits on any blank, so a value of only
+  # tabs or newlines is refused as empty too.
+  count=0
   set -f
   for origin in $2; do
+    count=$((count + 1))
     host=""
     port=""
     case "$origin" in
@@ -88,6 +88,10 @@ check_origins() {
     fi
   done
   set +f
+  if [ "$count" -eq 0 ]; then
+    echo "MT4_VNC=${MT4_VNC} needs $1, the https origin of that viewer's page" >&2
+    exit 2
+  fi
 }
 case "${MT4_VNC:-off}" in
   control) check_origins MT4_VNC_ORIGIN_CONTROL "${MT4_VNC_ORIGIN_CONTROL:-}" ;;

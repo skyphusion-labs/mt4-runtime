@@ -506,7 +506,7 @@ def test_a_bad_vnc_mode_refuses(value):
         ("both", "MT4_VNC_ORIGIN_VIEW"),
     ],
 )
-@pytest.mark.parametrize("empty", [None, "", "   "])
+@pytest.mark.parametrize("empty", [None, "", "   ", "\t", "\n", " \t\n "])
 def test_each_viewer_needs_its_own_origin(mode, missing, empty):
     kwargs = {"control": ORIGIN, "view": VIEW_ORIGIN}
     kwargs["control" if missing.endswith("CONTROL") else "view"] = empty
