@@ -18,6 +18,30 @@ over a profile saved with trading on; an Expert left on another chart in
 the profile loads under the same switches; and the first start without
 hooks copies the install folder's settings, so it inherits them.
 
+`MT4_VNC` (`off`, `control`, `view`, `both`; default `off`) serves the
+display in a browser through noVNC: control on `127.0.0.1:6080`, view
+only on `127.0.0.1:6081` (x11vnc `-viewonly`, measured to drop input).
+Both bind loopback only with no password; a cloudflared route behind
+Cloudflare Access is the only way in. A viewer that exits restarts on
+its own, backing off to 60 s, and never stops the terminal; its logs are
+capped at 1 MB. The healthcheck checks the viewer processes, not the
+restart loop. noVNC v1.6.0 is pinned by commit.
+`MT4_VNC_ORIGIN_CONTROL` and `MT4_VNC_ORIGIN_VIEW` are required with
+their viewers and passed to that viewer's websockify `ExpectOrigin`
+plugin: a WebSocket from any other Origin, none, or the other viewer's
+page gets 403 (measured), so another site cannot drive the terminal with
+the operator's Access cookie. Each origin must be as a browser sends it
+(lowercase host, port 1 to 65535, not 443). `mandatory.json` pins the page's socket to
+its own origin. The view viewer runs with `-nosel`. noVNC subfolders no
+longer list. Viewer health moved out of the container healthcheck into
+`scripts/viewercheck.sh`. noVNC's licence texts ship in the image and
+NOTICE names all of its licences and where the GPL and LGPL sources are.
+`MT4_SIDECAR` now takes several executables joined by `:`, each an
+absolute path; any one
+exiting gives the others the same bounded stop and ends the container.
+A sidecar exiting now runs that stop (TERM to the rest, end the Wine
+session) where it used to kill the wineserver at once.
+
 ## 0.1.5
 
 `seccomp/wine.json` replaces `seccomp=unconfined`. The file is Docker's

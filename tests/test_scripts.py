@@ -172,7 +172,7 @@ def _run_stop(tmp_path, sidecar_takes, wait):
         _stop_block()
         + f'\nini="{ini}"\n'
         + sidecar
-        + "sidecar_pid=$!\n"
+        + "sidecar_pids=$!\n"
         + "sleep 0.3\nkill -TERM $$\nsleep 30 & wait $!\n"
     )
     proc = subprocess.Popen(["sh", "-c", script], env=env, start_new_session=True)
@@ -246,6 +246,65 @@ def test_a_good_ttl_passes():
     assert _checks({"MT4_STARTUP_FILE_TTL": ""}).returncode == 0
 
 
+def test_every_sidecar_in_a_list_is_checked(tmp_path):
+    good = []
+    for name in ("one", "two"):
+        path = tmp_path / name
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+        good.append(str(path))
+    assert _checks({"MT4_SIDECAR": ":".join(good)}).returncode == 0
+    result = _checks({"MT4_SIDECAR": f"{good[0]}:{tmp_path / 'missing'}"})
+    assert result.returncode == 2
+    assert "missing is not an executable" in result.stderr
+    for bad in (f"{good[0]}::{good[1]}", f":{good[0]}", f"{good[0]}:"):
+        result = _checks({"MT4_SIDECAR": bad})
+        assert result.returncode == 2, bad
+        assert "empty entry" in result.stderr
+    # A glob character is a name, not a pattern.
+    assert _checks({"MT4_SIDECAR": str(tmp_path / "*")}).returncode == 2
+
+
+@pytest.mark.parametrize("name", ["ls", "./ls", "bin/ls"])
+def test_a_sidecar_must_be_an_absolute_path(tmp_path, monkeypatch, name):
+    # An executable ./ls here would pass a file check and then run /bin/ls.
+    local = tmp_path / "ls"
+    local.write_text("#!/bin/sh\n")
+    local.chmod(0o755)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "ls").write_text("#!/bin/sh\n")
+    (tmp_path / "bin" / "ls").chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    result = _checks({"MT4_SIDECAR": name})
+    assert result.returncode == 2
+    assert "not an absolute path" in result.stderr
+
+
+def test_a_stop_with_ifs_still_set_to_colon_stops_every_sidecar(tmp_path):
+    log = tmp_path / "stub.log"
+    env = dict(os.environ)
+    env.update(PATH=f"{_stubs(tmp_path)}{os.pathsep}{env['PATH']}", STUB_LOG=str(log))
+    marks = [tmp_path / f"got-term-{i}" for i in (1, 2)]
+    starts = "".join(
+        f'(trap \'echo x > "{m}"; exit 0\' TERM; while :; do sleep 0.1; done) &\n'
+        'sidecar_pids="$sidecar_pids $!"\n'
+        for m in marks
+    )
+    script = (
+        'ini="/nonexistent"\nsidecar_pids=""\n'
+        + _stop_block()
+        + starts
+        + "sleep 0.3\nIFS=:\nstop\nsleep 0.5\n"
+    )
+    proc = subprocess.Popen(["sh", "-c", script], env=env, start_new_session=True)
+    proc.wait(timeout=20)
+    try:
+        os.killpg(proc.pid, 9)
+    except ProcessLookupError:
+        pass
+    assert all(m.exists() for m in marks)
+
+
 def test_a_sidecar_that_is_not_executable_refuses_before_the_terminal(tmp_path):
     plain = tmp_path / "sidecar.sh"
     plain.write_text("#!/bin/sh\n")
@@ -297,6 +356,18 @@ while :; do sleep 0.1; done
 """
 
 
+TAIL_QUITTER = """#!/bin/sh
+echo "quitter started" >> "$TAIL_LOG"
+sleep 0.2
+exit 3
+"""
+TAIL_STAYER = """#!/bin/sh
+echo "stayer common $MT4_COMMON_FILES" >> "$TAIL_LOG"
+trap 'echo "stayer got TERM" >> "$TAIL_LOG"; exit 0' TERM
+while :; do sleep 0.1; done
+"""
+
+
 def _run_tail(tmp_path, extra_env):
     text = (ROOT / "entrypoint.sh").read_text()
     tail = text[text.index("# checks-begin") :]
@@ -305,7 +376,8 @@ def _run_tail(tmp_path, extra_env):
     tail = tail.replace("/var/run/mt4", str(run_dir))
     tail = tail.replace("ini=/dev/shm/mt4-start.ini", f'ini="{tmp_path}/start.ini"')
     bin_dir = _stubs(tmp_path)
-    for name, body in (("wine", TAIL_WINE), ("winepath", '#!/bin/sh\necho "Z:$2"\n')):
+    wine_body = extra_env.pop("TAIL_WINE_BODY", TAIL_WINE)
+    for name, body in (("wine", wine_body), ("winepath", '#!/bin/sh\necho "Z:$2"\n')):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
     sidecar = tmp_path / "sidecar"
@@ -365,6 +437,228 @@ def test_a_terminal_that_exits_runs_the_stop(tmp_path):
     assert calls[-1] == "wineserver -k"
 
 
+def test_several_sidecars_start_and_one_exiting_stops_the_rest(tmp_path):
+    paths = []
+    for name, body in (("stayer", TAIL_STAYER), ("quitter", TAIL_QUITTER)):
+        path = tmp_path / name
+        path.write_text(body)
+        path.chmod(0o755)
+        paths.append(str(path))
+    # The terminal stub must outlive the quitter.
+    wine = TAIL_WINE.replace("sleep 0.5", "sleep 20")
+    result, calls = _run_tail(
+        tmp_path, {"MT4_SIDECAR": ":".join(paths), "TAIL_WINE_BODY": wine}
+    )
+    assert result.returncode == 1, result.stderr
+    assert "sidecar exited" in result.stderr
+    assert "quitter started" in calls
+    assert any(c.startswith("stayer common ") and c.endswith("/Common/Files") for c in calls)
+    assert "stayer got TERM" in calls
+    assert "wineboot --end-session" in calls
+    assert calls[-1] == "wineserver -k"
+    pids = (tmp_path / "run" / "sidecar.pid").read_text().split()
+    assert len(pids) == 2
+
+
+ORIGIN = "https://terminal.example.com"
+VIEW_ORIGIN = "https://terminal-view.example.com"
+
+
+def _vnc_check(value, control=ORIGIN, view=VIEW_ORIGIN, legacy=None):
+    env = dict(os.environ)
+    for key in ("MT4_VNC", "MT4_VNC_ORIGIN", "MT4_VNC_ORIGIN_CONTROL", "MT4_VNC_ORIGIN_VIEW"):
+        env.pop(key, None)
+    if value is not None:
+        env["MT4_VNC"] = value
+    if control is not None:
+        env["MT4_VNC_ORIGIN_CONTROL"] = control
+    if view is not None:
+        env["MT4_VNC_ORIGIN_VIEW"] = view
+    if legacy is not None:
+        env["MT4_VNC_ORIGIN"] = legacy
+    return subprocess.run(
+        ["sh", "-c", "set -eu\n" + _block("vnc-check") + "\nexit 0\n"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("value", [None, "", "off", "control", "view", "both"])
+def test_vnc_modes_pass(value):
+    assert _vnc_check(value).returncode == 0
+
+
+@pytest.mark.parametrize("value", ["on", "1", "Both", "control,view"])
+def test_a_bad_vnc_mode_refuses(value):
+    result = _vnc_check(value)
+    assert result.returncode == 2
+    assert "MT4_VNC" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "mode, missing",
+    [
+        ("control", "MT4_VNC_ORIGIN_CONTROL"),
+        ("view", "MT4_VNC_ORIGIN_VIEW"),
+        ("both", "MT4_VNC_ORIGIN_CONTROL"),
+        ("both", "MT4_VNC_ORIGIN_VIEW"),
+    ],
+)
+@pytest.mark.parametrize("empty", [None, "", "   ", "\t", "\n", " \t\n "])
+def test_each_viewer_needs_its_own_origin(mode, missing, empty):
+    kwargs = {"control": ORIGIN, "view": VIEW_ORIGIN}
+    kwargs["control" if missing.endswith("CONTROL") else "view"] = empty
+    result = _vnc_check(mode, **kwargs)
+    assert result.returncode == 2
+    assert missing in result.stderr
+
+
+def test_a_viewer_needs_only_its_own_origin():
+    assert _vnc_check("control", view=None).returncode == 0
+    assert _vnc_check("view", control=None).returncode == 0
+
+
+def test_off_needs_no_origin():
+    assert _vnc_check("off", control=None, view=None).returncode == 0
+
+
+def test_the_single_origin_variable_is_refused_by_name():
+    result = _vnc_check("control", legacy=ORIGIN)
+    assert result.returncode == 2
+    assert "MT4_VNC_ORIGIN_CONTROL" in result.stderr
+    assert _vnc_check("off", legacy=ORIGIN).returncode == 2
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://terminal.example.com",
+        "https://terminal.example.com:8443",
+        "https://terminal.example.com:1",
+        "https://terminal.example.com:65535",
+        "https://a.example.com https://b.example.com",
+        "https://localhost:6080",
+    ],
+)
+def test_good_origins_pass(origin):
+    assert _vnc_check("control", control=origin).returncode == 0
+    assert _vnc_check("view", view=origin).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://terminal.example.com",
+        "terminal.example.com",
+        "https://",
+        "https://terminal.example.com/",
+        "https://terminal.example.com/vnc.html",
+        "https://user@terminal.example.com",
+        "https://terminal.example.com:",
+        "https://:8443",
+        "https://a:1:2",
+        "https://*",
+        "https://ok.example.com http://bad.example.com",
+        # A browser sends none of these, so ExpectOrigin would 403 every time.
+        "https://terminal.example.com:443",
+        "https://terminal.example.com:abc",
+        "https://terminal.example.com:0",
+        "https://terminal.example.com:08443",
+        "https://terminal.example.com:65536",
+        "https://terminal.example.com:999999",
+        "https://Terminal.example.com",
+        "https://.example.com",
+        "https://terminal.example.com.",
+        "https://a..example.com",
+        "https://-a.example.com",
+    ],
+)
+@pytest.mark.parametrize("which", ["control", "view"])
+def test_bad_origins_refuse(origin, which):
+    result = _vnc_check(which, **{which: origin})
+    assert result.returncode == 2
+    assert "is not https://host" in result.stderr
+
+
+VNC_STUB = """#!/bin/sh
+echo "$(basename "$0") $*" >> "$STUB_LOG"
+sleep 30
+"""
+
+
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("off", []),
+        ("control", ["control"]),
+        ("view", ["view"]),
+        ("both", ["control", "view"]),
+    ],
+)
+def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "vnc-stale.pid").write_text("1\n")
+    block = _block("vnc").replace("/var/run/mt4", str(run_dir))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("x11vnc", "websockify"):
+        (bin_dir / name).write_text(VNC_STUB)
+        (bin_dir / name).chmod(0o755)
+    home = tmp_path / "home"
+    (home / "log").mkdir(parents=True)
+    log = tmp_path / "stub.log"
+    env = dict(os.environ)
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        HOME=str(home),
+        DISPLAY=":99",
+        MT4_VNC=mode,
+        MT4_VNC_ORIGIN_CONTROL=f"{ORIGIN} https://other.example.com",
+        MT4_VNC_ORIGIN_VIEW=VIEW_ORIGIN,
+        STUB_LOG=str(log),
+    )
+    proc = subprocess.Popen(
+        ["sh", "-c", "set -eu\n" + block + "\nsleep 1\n"],
+        env=env,
+        start_new_session=True,
+    )
+    assert proc.wait(timeout=10) == 0
+    try:
+        os.killpg(proc.pid, 9)
+    except ProcessLookupError:
+        pass
+    pids = sorted(p.name for p in run_dir.glob("vnc-*.pid"))
+    assert pids == [f"vnc-{name}.pid" for name in expected]
+    for name in expected:
+        # The viewer's two processes, not the loop.
+        assert len((run_dir / f"vnc-{name}.pid").read_text().split()) == 2
+    calls = log.read_text().splitlines() if log.exists() else []
+    vnc = sorted(c for c in calls if c.startswith("x11vnc "))
+    web = sorted(c for c in calls if c.startswith("websockify "))
+    assert len(vnc) == len(expected) and len(web) == len(expected)
+    for call in vnc:
+        assert "-localhost" in call.split()
+        assert "-display :99" in call
+    base = "websockify --web /opt/novnc --auth-plugin ExpectOrigin --auth-source "
+    control_cmd = f"{base}{ORIGIN} https://other.example.com 127.0.0.1:6080 127.0.0.1:5900"
+    view_cmd = f"{base}{VIEW_ORIGIN} 127.0.0.1:6081 127.0.0.1:5901"
+    for call in web:
+        assert call in (control_cmd, view_cmd)
+    if "control" in expected:
+        assert any(
+            "-rfbport 5900" in c and "-viewonly" not in c and "-nosel" not in c for c in vnc
+        )
+        # The control socket never takes the view page's origin.
+        assert control_cmd in web
+        assert VIEW_ORIGIN not in control_cmd
+    if "view" in expected:
+        assert any(c.endswith("-viewonly -nosel") and "-rfbport 5901" in c for c in vnc)
+        assert view_cmd in web
+
+
 def test_root_hands_over_as_trader(tmp_path):
     text = (ROOT / "entrypoint.sh").read_text()
     block = text[text.index("# root-begin") : text.index("# root-end")]
@@ -398,3 +692,69 @@ def test_root_hands_over_as_trader(tmp_path):
     assert result.stdout.startswith("USER=trader LOGNAME=trader ")
     assert "-u trader" in result.stdout
     assert "NOT-HANDED-OVER" not in result.stdout
+
+
+def _check(tmp_path, script, vnc_pids):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "xvfb.pid").write_text(f"{os.getpid()}\n")
+    if vnc_pids is not None:
+        (run_dir / "vnc-control.pid").write_text(vnc_pids)
+    text = (ROOT / "scripts" / script).read_text()
+    text = text.replace("/var/run/mt4", str(run_dir))
+    return subprocess.run(["sh", "-c", text], capture_output=True, text=True, check=False)
+
+
+def test_viewercheck_checks_the_viewer_processes(tmp_path):
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    live = os.getpid()
+    assert _check(tmp_path / "a", "viewercheck.sh", None).returncode == 0
+    assert _check(tmp_path / "b", "viewercheck.sh", f"{live} {live}\n").returncode == 0
+    # One of the two down (websockify here) is unhealthy.
+    result = _check(tmp_path / "c", "viewercheck.sh", f"{live} {dead.pid}\n")
+    assert result.returncode == 1
+    assert "vnc-control is down" in result.stderr
+
+
+def test_a_down_viewer_does_not_fail_the_container_healthcheck(tmp_path):
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    assert _check(tmp_path, "healthcheck.sh", f"{dead.pid} {dead.pid}\n").returncode == 0
+
+
+def test_a_viewer_that_keeps_failing_backs_off_and_caps_its_log(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    block = _block("vnc").replace("/var/run/mt4", str(run_dir))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "x11vnc").write_text("#!/bin/sh\nexit 1\n")
+    (bin_dir / "websockify").write_text("#!/bin/sh\nsleep 30\n")
+    for name in ("x11vnc", "websockify"):
+        (bin_dir / name).chmod(0o755)
+    home = tmp_path / "home"
+    (home / "log").mkdir(parents=True)
+    big = home / "log" / "x11vnc-control.log"
+    big.write_bytes(b"x" * (1048576 + 1))
+    env = dict(os.environ)
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        HOME=str(home),
+        DISPLAY=":99",
+        MT4_VNC="control",
+        MT4_VNC_ORIGIN_CONTROL=ORIGIN,
+    )
+    proc = subprocess.Popen(
+        ["sh", "-c", "set -eu\n" + block + "\nsleep 9\n"], env=env, start_new_session=True
+    )
+    assert proc.wait(timeout=20) == 0
+    try:
+        os.killpg(proc.pid, 9)
+    except ProcessLookupError:
+        pass
+    restarts = (home / "log" / "vnc.log").read_text().splitlines()
+    assert restarts[:2] == ["viewer control restarting in 2s", "viewer control restarting in 4s"]
+    # 2 + 4 seconds of waiting in 9: three starts at most, not four or more.
+    assert len(restarts) <= 3
+    assert big.stat().st_size < 1048576

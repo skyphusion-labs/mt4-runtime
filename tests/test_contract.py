@@ -8,6 +8,7 @@ SHELLS = (
     "entrypoint.sh",
     "scripts/install-mt4.sh",
     "scripts/healthcheck.sh",
+    "scripts/viewercheck.sh",
     "scripts/smoke.sh",
     "scripts/deploy-expert.sh",
     "infra/azure/up.sh",
@@ -53,6 +54,21 @@ def test_cloudflared_pin_is_a_sha256():
         "ARG CLOUDFLARED_SHA256="
         "1f99fb518b83dec2ba8d870a7cc991d82a77e6196295a3d2754ba17ab9f91872"
     ) in dockerfile
+
+
+def test_novnc_is_pinned_to_a_commit_and_the_viewer_is_installed():
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert "ARG NOVNC_VERSION=v1.6.0" in dockerfile
+    assert "ARG NOVNC_COMMIT=a8dfd6a3ea3c74244f5ebdaa5a7f1023007a7820" in dockerfile
+    assert 'test "$(git -C /tmp/novnc rev-parse HEAD)" = "${NOVNC_COMMIT}"' in dockerfile
+    for package in ("x11vnc", "python3-websockify"):
+        assert package in dockerfile
+    # The node toolchain the distro novnc package pulls in is not wanted.
+    assert "nodejs" not in dockerfile
+    # The socket stays on the page's own origin; licence texts ship.
+    assert '{"host": "", "port": "", "path": "websockify"' in dockerfile
+    assert "/opt/novnc/mandatory.json" in dockerfile
+    assert "cp /tmp/novnc/docs/LICENSE.* /opt/novnc/docs/" in dockerfile
 
 
 def test_seccomp_profile_allows_what_wine_needs():

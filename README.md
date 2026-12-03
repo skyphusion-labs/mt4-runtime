@@ -26,7 +26,7 @@ before.
 | `MT4_EXPERT`, `MT4_SYMBOL`, `MT4_PERIOD` | Attach that Expert to one chart at start. `MT4_EXPERT` defaults to the source's file name. |
 | `MT4_EXPERT_TRADES` | `1` lets the Expert trade. Anything else leaves Expert trading off. `1` without an Expert stops the container at start. |
 | `MT4_LOGIN`, `MT4_SERVER`, `MT4_PASSWORD_FILE` | Log in at start. All three, or none; without `MT4_LOGIN` no password is read. `MT4_PASSWORD` works too, but then the password is in the container's environment and in `docker inspect`. |
-| `MT4_SIDECAR` | An executable run next to the terminal, with `MT4_COMMON_FILES` set to Terminal Common Files inside the Wine prefix. If either process exits, the container exits. |
+| `MT4_SIDECAR` | One executable, or several joined by `:`, each an absolute path, run next to the terminal with `MT4_COMMON_FILES` set to Terminal Common Files inside the Wine prefix. They take no arguments; use a wrapper script for those. If the terminal or any one of them exits, the others get the stop below and the container exits. |
 
 With any of these set, the terminal starts `/portable`, so its data
 folder is the install folder, and it gets a startup file on every start.
@@ -52,7 +52,7 @@ executable file, and a startup file `winepath` cannot name.
 
 On `docker stop`, and when the terminal exits on its own, the sidecar
 gets SIGTERM and up to `MT4_SIDECAR_STOP_WAIT` seconds (default 3) to
-exit, while the Wine session is ended so the terminal can close cleanly.
+exit (one wait shared by all sidecars, not one each), while the Wine session is ended so the terminal can close cleanly.
 Docker allows 10 seconds by default; a wait above about 5 seconds needs a
 larger `stop_grace_period` (or `docker stop -t`), or the rest is SIGKILL.
 
@@ -85,9 +85,101 @@ Limits, stated plainly:
 * The Expert initialises only after the terminal is logged in and the
   chart has data. Without a broker login it never answers anything.
 
+## Watching the terminal
+
+`MT4_VNC` puts the display in a browser through noVNC. It is off by
+default.
+
+| `MT4_VNC` | Viewers started |
+| --- | --- |
+| `off` (default) | none |
+| `control` | `127.0.0.1:6080`, mouse and keyboard reach the terminal |
+| `view` | `127.0.0.1:6081`, view only |
+| `both` | both of the above |
+
+Any other value stops the container before Xvfb starts.
+
+Each viewer needs the https origin its page is served from:
+`MT4_VNC_ORIGIN_CONTROL` for `control`, `MT4_VNC_ORIGIN_VIEW` for `view`,
+both for `both`, for example `https://terminal.example.com` and
+`https://terminal-view.example.com`. Several are separated by spaces.
+Each must be written as a browser sends it: a lowercase host, and a port
+only when it is not the default, 1 to 65535 with no leading zero (`:443`
+is refused, because a browser leaves it out and the check compares the
+whole string). The old single `MT4_VNC_ORIGIN` is refused by name.
+websockify is started with `--auth-plugin ExpectOrigin` and that viewer's
+list, so a WebSocket whose `Origin` is not listed, or has none, gets 403.
+The lists are separate so the control socket never accepts the view
+page's origin: the two hostnames are same-site, so the cookie's SameSite
+setting cannot keep them apart. Without the check, any page the viewer's
+browser opens while signed in to Access could open the socket with the
+Access cookie and drive the terminal (measured with websockify 0.10: a
+foreign Origin got 101 before; now a foreign Origin, no Origin, and the
+other viewer's origin get 403, and each page's own gets 101). Also set each
+Access application's cookie to SameSite Strict.
+
+The page is `/` on either port; it connects and scales to the window on
+open. `mandatory.json` fixes the socket to the page's own origin, so a
+`?host=` or `?port=` in the URL cannot point the page at another server.
+Several people can watch one viewer at once and see the same screen.
+On `control` they also share one mouse and one keyboard.
+
+View only is enforced by x11vnc (`-viewonly`), not by the page: input
+sent to the view port is dropped by the server (measured: a pointer
+move through 5901 left the pointer where it was, the same move through
+5900 moved it). The view viewer also runs with `-nosel`, so the clipboard
+does not reach it (from the x11vnc manual; not measured).
+
+Both viewers bind `127.0.0.1` only and ask for no password. The container
+publishes no ports, so the only way in from outside is a cloudflared
+route to 6080 or 6081, and whatever guards that route is the only gate.
+Put each route behind its own Cloudflare Access application. A route
+with no Access policy hands the terminal to anyone with the hostname.
+
+`control` is full control of a logged-in terminal. Whoever reaches 6080
+can turn AutoTrading on by hand and place orders, past
+`MT4_EXPERT_TRADES` and past any check a sidecar makes. It is also the
+container's user: the terminal can open files and build and run its own
+programs, so a person on 6080 can read the broker password file, the
+account saved in the prefix, and the tunnel token in the environment of
+the running `cloudflared`. Give that route the tightest Access policy you
+have, and give everyone else `view`.
+
+Loopback is shared by everything in the container's network namespace:
+the terminal, its Experts and every sidecar, and on Azure Container
+Instances every container in the same container group. Any of them can
+reach 5900 with no password. Inside this container that is the same user
+already, so it is not a new boundary; an ACI group is wider, and with
+`network_mode: host` (or `--network host`) loopback is the host's, so
+every process on the host can. Keep other containers out of the group,
+do not use host networking with a viewer, or leave `MT4_VNC` off.
+Separate Access apps for 6080 and 6081 let one person drive while
+another only watches. See `examples/cloudflared/config.yml.example`.
+
+Each viewer restarts on its own if x11vnc or websockify exits; it does
+not stop the terminal or the container. A viewer that keeps failing
+waits 2, 4, 8 and so on up to 60 seconds between starts, back to 2 after
+a start that lasted a minute. Restarts are logged in `~/log/vnc.log`.
+Each viewer log is emptied before a start once it passes 1 MB.
+
+Viewer health is not in the container's `HEALTHCHECK`, so a probe that
+restarts unhealthy containers never restarts the terminal over a viewer.
+`/opt/mt4-runtime/scripts/viewercheck.sh` checks the x11vnc and
+websockify processes of each viewer's latest start: exit 1 while one
+that was asked for is down, including between restarts.
+
+websockify 0.10 has no switch to stop listing folders, so the image puts
+an empty `index.html` in each noVNC folder.
+
+noVNC is v1.6.0, cloned at build and checked against its commit. Its
+licences are in `NOTICE`; its `LICENSE.txt` and `docs/LICENSE.*` are in
+`/opt/novnc`.
+
 ## License
 
-This repository is Apache-2.0. Wine is LGPL-2.1. cloudflared is Apache-2.0.
+This repository's own files are Apache-2.0. The image also carries
+Wine (LGPL-2.1), cloudflared (Apache-2.0), x11vnc (GPL-2.0-or-later),
+websockify (LGPL-3.0) and noVNC (MPL-2.0 and others). See `NOTICE`.
 MetaTrader 4 is a MetaQuotes program and is not shipped here. See `NOTICE`.
 
 ## Build

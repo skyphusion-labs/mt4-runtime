@@ -23,6 +23,86 @@ fi
 
 mkdir -p "$HOME/log" /var/run/mt4
 
+# vnc-check-begin
+# Checked before anything starts, so a typo does not leave a viewer off
+# that someone expected to use.
+case "${MT4_VNC:-off}" in
+  off | control | view | both) ;;
+  *)
+    echo "MT4_VNC must be off, control, view or both" >&2
+    exit 2
+    ;;
+esac
+# websockify does not check Origin and x11vnc asks for no password, so
+# without an Origin check any page the viewer's browser opens could drive
+# the socket with the Access cookie. Each viewer has its own list, so the
+# control socket never accepts the view page's origin: the two hostnames
+# are same-site, so SameSite cannot keep them apart.
+# MT4_VNC_ORIGIN_CONTROL and MT4_VNC_ORIGIN_VIEW are the allowed origins,
+# separated by spaces, each exactly as a browser sends it: https://host
+# with a lowercase host, or https://host:port with a port of 1 to 65535,
+# no leading zero, and not 443 (a browser leaves the default port out, and
+# ExpectOrigin compares the whole string).
+if [ -n "${MT4_VNC_ORIGIN:-}" ]; then
+  echo "MT4_VNC_ORIGIN is replaced by MT4_VNC_ORIGIN_CONTROL and MT4_VNC_ORIGIN_VIEW" >&2
+  exit 2
+fi
+check_origins() {
+  # Counted in the loop, which splits on any blank, so a value of only
+  # tabs or newlines is refused as empty too.
+  count=0
+  set -f
+  for origin in $2; do
+    count=$((count + 1))
+    host=""
+    port=""
+    case "$origin" in
+      https://*) host=${origin#https://} ;;
+    esac
+    case "$host" in
+      *:*)
+        port=${host#*:}
+        host=${host%%:*}
+        ;;
+    esac
+    bad=0
+    case "$host" in
+      '' | .* | *. | *..* | -* | *[!a-z0-9.-]*) bad=1 ;;
+    esac
+    case "$origin" in
+      *:) bad=1 ;;
+    esac
+    if [ -n "$port" ]; then
+      case "$port" in
+        0* | *[!0-9]*) bad=1 ;;
+        *)
+          if [ "${#port}" -gt 5 ] || [ "$port" -gt 65535 ] || [ "$port" -eq 443 ]; then
+            bad=1
+          fi
+          ;;
+      esac
+    fi
+    if [ "$bad" -ne 0 ]; then
+      echo "$1 $origin is not https://host or https://host:port as a browser sends it (lowercase host, port 1 to 65535, not 443)" >&2
+      exit 2
+    fi
+  done
+  set +f
+  if [ "$count" -eq 0 ]; then
+    echo "MT4_VNC=${MT4_VNC} needs $1, the https origin of that viewer's page" >&2
+    exit 2
+  fi
+}
+case "${MT4_VNC:-off}" in
+  control) check_origins MT4_VNC_ORIGIN_CONTROL "${MT4_VNC_ORIGIN_CONTROL:-}" ;;
+  view) check_origins MT4_VNC_ORIGIN_VIEW "${MT4_VNC_ORIGIN_VIEW:-}" ;;
+  both)
+    check_origins MT4_VNC_ORIGIN_CONTROL "${MT4_VNC_ORIGIN_CONTROL:-}"
+    check_origins MT4_VNC_ORIGIN_VIEW "${MT4_VNC_ORIGIN_VIEW:-}"
+    ;;
+esac
+# vnc-check-end
+
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp >"$HOME/log/xvfb.log" 2>&1 &
 echo $! >/var/run/mt4/xvfb.pid
 
@@ -45,6 +125,70 @@ fi
 # own the display first.
 openbox >"$HOME/log/openbox.log" 2>&1 &
 echo $! >/var/run/mt4/openbox.pid
+
+# vnc-begin
+# A browser view of the display. x11vnc and websockify both bind loopback
+# only and ask for no password: the only way in from outside is a tunnel
+# route, and whatever guards that route (Cloudflare Access) is the only
+# gate. Each viewer runs in a loop, so a crash brings it back and never
+# takes the terminal down with it. control: 5900, web 6080.
+# view (x11vnc -viewonly -nosel: no input, no clipboard): 5901, web 6081.
+# The loop writes the x11vnc and websockify pids to vnc-<name>.pid on
+# every start, so the healthcheck sees the viewer, not the loop. A viewer
+# that keeps failing backs off from 2 to 60 seconds, and a log over 1 MB
+# is emptied before the next start.
+rm -f /var/run/mt4/vnc-*.pid
+vnc_log_cap() {
+  if [ -f "$1" ] && [ "$(wc -c <"$1")" -gt 1048576 ]; then
+    : >"$1"
+  fi
+}
+start_vnc() {
+  (
+    delay=2
+    while :; do
+      vnc_log_cap "$HOME/log/x11vnc-$1.log"
+      vnc_log_cap "$HOME/log/novnc-$1.log"
+      vnc_log_cap "$HOME/log/vnc.log"
+      # $4 is a constant, empty or "-viewonly -nosel", and must split.
+      # shellcheck disable=SC2086
+      x11vnc -display "$DISPLAY" -localhost -rfbport "$2" -shared -forever \
+        -nopw -quiet $4 >>"$HOME/log/x11vnc-$1.log" 2>&1 &
+      vnc=$!
+      websockify --web /opt/novnc \
+        --auth-plugin ExpectOrigin --auth-source "$5" \
+        "127.0.0.1:$3" "127.0.0.1:$2" >>"$HOME/log/novnc-$1.log" 2>&1 &
+      web=$!
+      echo "$vnc $web" >"/var/run/mt4/vnc-$1.pid"
+      started=$(date +%s)
+      # Whichever ends first, restart the pair.
+      while kill -0 "$vnc" 2>/dev/null && kill -0 "$web" 2>/dev/null; do
+        sleep 2
+      done
+      kill "$vnc" "$web" 2>/dev/null || true
+      wait "$vnc" "$web" 2>/dev/null || true
+      # A pair that ran a minute was healthy: start the back-off again.
+      if [ $(($(date +%s) - started)) -ge 60 ]; then
+        delay=2
+      fi
+      echo "viewer $1 restarting in ${delay}s" >>"$HOME/log/vnc.log"
+      sleep "$delay"
+      delay=$((delay * 2))
+      if [ "$delay" -gt 60 ]; then
+        delay=60
+      fi
+    done
+  ) &
+}
+case "${MT4_VNC:-off}" in
+  control) start_vnc control 5900 6080 "" "$MT4_VNC_ORIGIN_CONTROL" ;;
+  view) start_vnc view 5901 6081 "-viewonly -nosel" "$MT4_VNC_ORIGIN_VIEW" ;;
+  both)
+    start_vnc control 5900 6080 "" "$MT4_VNC_ORIGIN_CONTROL"
+    start_vnc view 5901 6081 "-viewonly -nosel" "$MT4_VNC_ORIGIN_VIEW"
+    ;;
+esac
+# vnc-end
 
 if [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
   : >/var/run/mt4/tunnel.requested
@@ -102,9 +246,35 @@ if [ "${#ttl}" -gt 4 ] || [ "$ttl" -lt 10 ] || [ "$ttl" -gt 3600 ]; then
   echo "MT4_STARTUP_FILE_TTL must be 10 to 3600 seconds" >&2
   exit 2
 fi
-if [ -n "${MT4_SIDECAR:-}" ] && { [ ! -f "$MT4_SIDECAR" ] || [ ! -x "$MT4_SIDECAR" ]; }; then
-  echo "MT4_SIDECAR $MT4_SIDECAR is not an executable file" >&2
-  exit 2
+# MT4_SIDECAR is one path or several joined by ':'. Every one must be an
+# executable file; an empty entry (a doubled or leading ':') is refused.
+if [ -n "${MT4_SIDECAR:-}" ]; then
+  case "$MT4_SIDECAR" in
+    :* | *::* | *:)
+      echo "MT4_SIDECAR has an empty entry" >&2
+      exit 2
+      ;;
+  esac
+  set -f
+  old_ifs=$IFS
+  IFS=:
+  for sidecar in $MT4_SIDECAR; do
+    # A bare name is checked here as a file in this folder but run from
+    # PATH, so the two could differ. Only absolute paths.
+    case "$sidecar" in
+      /*) ;;
+      *)
+        echo "MT4_SIDECAR $sidecar is not an absolute path" >&2
+        exit 2
+        ;;
+    esac
+    if [ ! -f "$sidecar" ] || [ ! -x "$sidecar" ]; then
+      echo "MT4_SIDECAR $sidecar is not an executable file" >&2
+      exit 2
+    fi
+  done
+  IFS=$old_ifs
+  set +f
 fi
 # checks-end
 
@@ -119,22 +289,34 @@ fi
 # is private to this container unless the IPC namespace is shared
 # (--ipc=host or --ipc=container:).
 ini=/dev/shm/mt4-start.ini
-sidecar_pid=""
+sidecar_pids=""
 # stop-begin
 # docker stop signals only this shell (tini forwards to it), and once this
 # shell exits everything left is SIGKILLed. So pass the stop on and wait:
 # TERM the sidecar, end the Wine session so the terminal gets its shutdown
 # messages and can save, give the sidecar a bounded time to finish, then
 # take the wineserver down. All of it fits Docker's 10 s default.
+# A stop can arrive while IFS is something else; split the pids on spaces.
+default_ifs=$(printf ' \t\nx')
+default_ifs=${default_ifs%x}
+any_sidecar_alive() {
+  IFS=$default_ifs
+  for pid in $sidecar_pids; do
+    if kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
 stop() {
+  IFS=$default_ifs
   rm -f "$ini"
-  if [ -n "$sidecar_pid" ]; then
-    kill -TERM "$sidecar_pid" 2>/dev/null || true
-  fi
+  for pid in $sidecar_pids; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
   timeout 5 wineboot --end-session >/dev/null 2>&1 || true
   waited=0
-  while [ -n "$sidecar_pid" ] && kill -0 "$sidecar_pid" 2>/dev/null \
-    && [ "$waited" -lt "${MT4_SIDECAR_STOP_WAIT:-3}" ]; do
+  while any_sidecar_alive && [ "$waited" -lt "${MT4_SIDECAR_STOP_WAIT:-3}" ]; do
     sleep 1
     waited=$((waited + 1))
   done
@@ -170,28 +352,41 @@ echo "$terminal_pid" >/var/run/mt4/terminal.pid
 # need longer; MT4_STARTUP_FILE_TTL sets the seconds (checked above).
 (sleep "$ttl"; rm -f "$ini") &
 
-# One optional process next to the terminal, as the same user. It shares
-# the terminal's uid, so it can read anything the terminal can, including
-# the broker password in the startup file or a password file, and the
-# account the terminal may save in the prefix. That is a limit of this
-# hook, not a boundary.
+# Optional processes next to the terminal, as the same user. They share
+# the terminal's uid, so each can read anything the terminal can,
+# including the broker password in the startup file or a password file,
+# and the account the terminal may save in the prefix. That is a limit of
+# this hook, not a boundary.
 if [ -n "${MT4_SIDECAR:-}" ]; then
   MT4_COMMON_FILES=$(python3 -m mt4runtime common-files --prefix "$WINEPREFIX" --user "$(id -un)")
   mkdir -p "$MT4_COMMON_FILES"
   export MT4_COMMON_FILES
-  "$MT4_SIDECAR" &
-  sidecar_pid=$!
-  echo "$sidecar_pid" >/var/run/mt4/sidecar.pid
+  : >/var/run/mt4/sidecar.pid
+  # Split once into the positional parameters (the terminal already has
+  # its arguments), so IFS is the default whenever a stop can run.
+  set -f
+  IFS=:
+  # shellcheck disable=SC2086
+  set -- $MT4_SIDECAR
+  IFS=$default_ifs
+  set +f
+  for sidecar in "$@"; do
+    "$sidecar" &
+    sidecar_pids="$sidecar_pids $!"
+    echo "$!" >>/var/run/mt4/sidecar.pid
+  done
 fi
 
-# Either process ending ends the container, so the restart policy brings
-# both back together.
+# Any of these processes ending ends the container, so the restart policy
+# brings them all back together. The others get the same bounded stop.
 while kill -0 "$terminal_pid" 2>/dev/null; do
-  if [ -n "$sidecar_pid" ] && ! kill -0 "$sidecar_pid" 2>/dev/null; then
-    echo "sidecar exited" >&2
-    wineserver -k >/dev/null 2>&1 || true
-    exit 1
-  fi
+  for pid in $sidecar_pids; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "sidecar exited" >&2
+      stop
+      exit 1
+    fi
+  done
   # In the background, so a stop signal runs the trap at once rather than
   # after the sleep.
   sleep 5 &

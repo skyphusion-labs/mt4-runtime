@@ -1,9 +1,22 @@
 # Reference only. The entrypoint uses CLOUDFLARE_TUNNEL_TOKEN and does not
-# read this file. Do not commit a credentials file.
+# read this file. Do not commit a credentials file. With a token, set the
+# same routes as public hostnames on the tunnel in the dashboard.
+#
+# Every hostname here needs its own Cloudflare Access application, with its
+# cookie set to SameSite Strict. The services behind them ask for no
+# password of their own. MT4_VNC_ORIGIN_CONTROL is https://terminal...
+# and MT4_VNC_ORIGIN_VIEW is https://terminal-view... below.
 tunnel: example
 credentials-file: /home/trader/.cloudflared/example.json
 
 ingress:
+  # A web app run as a sidecar, bound on 127.0.0.1.
   - hostname: desk.example.com
     service: http://127.0.0.1:8080
+  # MT4_VNC=control or both: mouse and keyboard reach the terminal.
+  - hostname: terminal.example.com
+    service: http://127.0.0.1:6080
+  # MT4_VNC=view or both: watch only.
+  - hostname: terminal-view.example.com
+    service: http://127.0.0.1:6081
   - service: http_status:404
