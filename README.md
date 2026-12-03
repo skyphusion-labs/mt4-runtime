@@ -32,8 +32,17 @@ With any of these set, the terminal starts `/portable`, so its data
 folder is the install folder.
 
 The startup file holds the broker password. It is written to `/dev/shm`,
-which is a tmpfs in every Docker container, mode 0600, and deleted 60
-seconds after the terminal starts or when the entrypoint exits.
+which is a tmpfs in every Docker container, mode 0600, and deleted
+`MT4_STARTUP_FILE_TTL` seconds (default 60) after the terminal starts, or
+when the entrypoint exits. If a slow first start has not read it by then,
+the login fails without a clear sign; raise the value.
+
+`MT4_EXPERT_TRADES=1` without an Expert stops the container at start.
+
+On `docker stop` the sidecar gets SIGTERM and up to
+`MT4_SIDECAR_STOP_WAIT` seconds (default 3) to exit, while the Wine
+session is ended so the terminal can close cleanly. Keep the sum under
+Docker's stop timeout (10 s by default).
 
 Limits, stated plainly:
 

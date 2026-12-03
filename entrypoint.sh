@@ -79,6 +79,13 @@ if [ -n "${MT4_EXPERT_SOURCE:-}" ]; then
   export MT4_EXPERT
 fi
 
+# trades-begin
+if [ "${MT4_EXPERT_TRADES:-0}" = "1" ] && [ -z "${MT4_EXPERT:-}" ]; then
+  echo "MT4_EXPERT_TRADES=1 needs an Expert (MT4_EXPERT or MT4_EXPERT_SOURCE)" >&2
+  exit 2
+fi
+# trades-end
+
 # Unchanged when no hook is asked for: the terminal is the process.
 if [ -z "${MT4_EXPERT:-}" ] && [ -z "${MT4_LOGIN:-}" ] && [ -z "${MT4_SIDECAR:-}" ]; then
   exec wine "$terminal"
@@ -91,15 +98,23 @@ fi
 ini=/dev/shm/mt4-start.ini
 sidecar_pid=""
 # stop-begin
-# docker stop signals only this shell (tini forwards to it). Pass it on:
-# stop the sidecar, end the Wine session so the terminal gets its
-# shutdown messages and can save, then take the wineserver down.
+# docker stop signals only this shell (tini forwards to it), and once this
+# shell exits everything left is SIGKILLed. So pass the stop on and wait:
+# TERM the sidecar, end the Wine session so the terminal gets its shutdown
+# messages and can save, give the sidecar a bounded time to finish, then
+# take the wineserver down. All of it fits Docker's 10 s default.
 stop() {
   rm -f "$ini"
   if [ -n "$sidecar_pid" ]; then
-    kill "$sidecar_pid" 2>/dev/null || true
+    kill -TERM "$sidecar_pid" 2>/dev/null || true
   fi
-  timeout 8 wineboot --end-session >/dev/null 2>&1 || true
+  timeout 5 wineboot --end-session >/dev/null 2>&1 || true
+  waited=0
+  while [ -n "$sidecar_pid" ] && kill -0 "$sidecar_pid" 2>/dev/null \
+    && [ "$waited" -lt "${MT4_SIDECAR_STOP_WAIT:-3}" ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
   wineserver -k >/dev/null 2>&1 || true
 }
 trap 'rm -f "$ini"' EXIT
@@ -118,8 +133,9 @@ wine "$terminal" "$@" >"$HOME/log/terminal.log" 2>&1 &
 terminal_pid=$!
 echo "$terminal_pid" >/var/run/mt4/terminal.pid
 
-# The terminal reads the startup file at launch.
-(sleep 60; rm -f "$ini") &
+# The terminal reads the startup file at launch. A slow first start may
+# need longer; MT4_STARTUP_FILE_TTL sets the seconds.
+(sleep "${MT4_STARTUP_FILE_TTL:-60}"; rm -f "$ini") &
 
 # One optional process next to the terminal, as the same user. It shares
 # the terminal's uid and environment, so it can read anything the
@@ -142,7 +158,10 @@ while kill -0 "$terminal_pid" 2>/dev/null; do
     wineserver -k >/dev/null 2>&1 || true
     exit 1
   fi
-  sleep 5
+  # In the background, so a stop signal runs the trap at once rather than
+  # after the sleep.
+  sleep 5 &
+  wait $! || true
 done
 echo "terminal exited" >&2
 if [ -n "$sidecar_pid" ]; then

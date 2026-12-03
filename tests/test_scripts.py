@@ -148,25 +148,68 @@ def test_normal_exit_removes_the_startup_file(tmp_path):
     assert not ini.exists()
 
 
-def test_stop_signal_ends_wine_and_the_sidecar(tmp_path):
+def _run_stop(tmp_path, sidecar_takes, wait):
+    """Run the stop block with a sidecar that needs time to finish its write.
+
+    After the shell exits, SIGKILL whatever is left, as container teardown
+    does. Return what the sidecar managed to write and the stub calls.
+    """
     ini = tmp_path / "start.ini"
     ini.write_text("Password=x\n")
     log = tmp_path / "stub.log"
-    marker = tmp_path / "sidecar-alive"
+    done = tmp_path / "sidecar-finished"
     env = dict(os.environ)
-    env.update(PATH=f"{_stubs(tmp_path)}{os.pathsep}{env['PATH']}", STUB_LOG=str(log))
+    env.update(
+        PATH=f"{_stubs(tmp_path)}{os.pathsep}{env['PATH']}",
+        STUB_LOG=str(log),
+        MT4_SIDECAR_STOP_WAIT=str(wait),
+    )
+    sidecar = (
+        f'(trap \'sleep {sidecar_takes}; echo ok > "{done}"; exit 0\' TERM; '
+        "while :; do sleep 0.1; done) &\n"
+    )
     script = (
         _stop_block()
         + f'\nini="{ini}"\n'
-        + f'(trap "exit 0" TERM; while :; do touch "{marker}"; sleep 0.1; done) &\n'
+        + sidecar
         + "sidecar_pid=$!\n"
-        + "sleep 0.3\nkill -TERM $$\nsleep 5\n"
+        + "sleep 0.3\nkill -TERM $$\nsleep 30 & wait $!\n"
     )
-    result = subprocess.run(["sh", "-c", script], env=env, check=False, timeout=10)
-    assert result.returncode == 143
-    assert not ini.exists()
-    calls = log.read_text().splitlines()
+    proc = subprocess.Popen(["sh", "-c", script], env=env, start_new_session=True)
+    code = proc.wait(timeout=20)
+    try:
+        os.killpg(proc.pid, 9)
+    except ProcessLookupError:
+        pass
+    time.sleep(0.3)
+    calls = log.read_text().splitlines() if log.exists() else []
+    return code, ini.exists(), done.exists(), calls
+
+
+def test_stop_waits_for_the_sidecar_to_finish(tmp_path):
+    code, ini_left, finished, calls = _run_stop(tmp_path, sidecar_takes=1, wait=3)
+    assert code == 143
+    assert not ini_left
+    assert finished, "the sidecar was killed before it finished"
     assert calls == ["wineboot --end-session", "wineserver -k"]
-    marker.unlink()
-    time.sleep(0.5)
-    assert not marker.exists(), "sidecar still running"
+
+
+def test_stop_wait_is_bounded(tmp_path):
+    start = time.monotonic()
+    code, _, finished, _ = _run_stop(tmp_path, sidecar_takes=30, wait=1)
+    assert code == 143
+    assert not finished
+    assert time.monotonic() - start < 8
+
+
+def test_trading_without_an_expert_refuses(tmp_path):
+    text = (ROOT / "entrypoint.sh").read_text()
+    block = text[text.index("# trades-begin") : text.index("# trades-end")]
+    env = dict(os.environ)
+    env.pop("MT4_EXPERT", None)
+    env["MT4_EXPERT_TRADES"] = "1"
+    result = subprocess.run(["sh", "-c", block + "\nexit 0\n"], env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 2
+    assert "needs an Expert" in result.stderr
+    env["MT4_EXPERT"] = "MyExpert"
+    assert subprocess.run(["sh", "-c", block + "\nexit 0\n"], env=env, check=False).returncode == 0
