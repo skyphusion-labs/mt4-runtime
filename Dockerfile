@@ -89,13 +89,20 @@ RUN git clone --depth 1 --branch "${NOVNC_VERSION}" https://github.com/novnc/noV
 RUN if getent passwd ubuntu >/dev/null; then userdel -r ubuntu; fi \
     && useradd --create-home --shell /bin/bash --uid 1000 --user-group trader \
     && mkdir -p /opt/mt4-runtime /home/trader/.mt4 /home/trader/log /var/run/mt4 \
-    && chown -R trader:trader /home/trader /var/run/mt4 /opt/mt4-runtime
+    && chown -R trader:trader /home/trader /var/run/mt4
 
-COPY mt4runtime /opt/mt4-runtime/mt4runtime
-COPY entrypoint.sh /opt/mt4-runtime/entrypoint.sh
-COPY scripts/ /opt/mt4-runtime/scripts/
-RUN chmod 0755 /opt/mt4-runtime/entrypoint.sh /opt/mt4-runtime/scripts/*.sh \
-    && chown -R trader:trader /opt/mt4-runtime
+# Root runs the entrypoint and the healthcheck, so everything under
+# /opt/mt4-runtime is owned by root and not writable by trader: 0755 for
+# directories and scripts, 0644 for the rest. Nothing there is written at
+# run time (PYTHONDONTWRITEBYTECODE is set); trader state lives under
+# /home/trader and /var/run/mt4.
+COPY --chown=root:root mt4runtime /opt/mt4-runtime/mt4runtime
+COPY --chown=root:root entrypoint.sh /opt/mt4-runtime/entrypoint.sh
+COPY --chown=root:root scripts/ /opt/mt4-runtime/scripts/
+RUN chown -R root:root /opt/mt4-runtime \
+    && find /opt/mt4-runtime -type d -exec chmod 0755 '{}' + \
+    && find /opt/mt4-runtime -type f -exec chmod 0644 '{}' + \
+    && chmod 0755 /opt/mt4-runtime/entrypoint.sh /opt/mt4-runtime/scripts/*.sh
 
 VOLUME ["/home/trader/.mt4"]
 WORKDIR /home/trader

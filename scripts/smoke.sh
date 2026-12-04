@@ -30,4 +30,11 @@ if [ -n "$found" ]; then
   echo "terminal.exe must not be baked into the image" >&2
   exit 1
 fi
+# Root runs everything under /opt/mt4-runtime, so it must be root-owned and
+# not writable by group or others.
+bad=$(find /opt/mt4-runtime \( ! -user root -o ! -group root -o -perm /022 \) -print)
+if [ -n "$bad" ]; then
+  echo "not root-owned or writable by others: $bad" >&2
+  exit 1
+fi
 echo "smoke ok"
