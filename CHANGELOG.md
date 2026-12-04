@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+Hardening: everything under `/opt/mt4-runtime` is now owned by root and
+not writable by `trader` (0755 directories and scripts, 0644 other files).
+Root runs the entrypoint and the healthcheck, so the scripts it runs are
+owned by root. A test reads the Dockerfile and entrypoint for any
+ownership handoff of those paths, and `smoke.sh` checks ownership in the
+built image.
+
 A container restart no longer blocks Xvfb. The entrypoint removes the
 previous run's `/tmp/.X99-lock` and `/tmp/.X11-unix/X99` before it starts
 Xvfb, unless the pid in the lock is a running Xvfb (a bare pid check is
