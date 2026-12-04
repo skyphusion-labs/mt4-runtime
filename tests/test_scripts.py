@@ -3,6 +3,7 @@
 
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -758,3 +759,71 @@ def test_a_viewer_that_keeps_failing_backs_off_and_caps_its_log(tmp_path):
     # 2 + 4 seconds of waiting in 9: three starts at most, not four or more.
     assert len(restarts) <= 3
     assert big.stat().st_size < 1048576
+
+
+def _xlock_run(tmp_path, lock_text, fake_xvfb=False):
+    xtmp = tmp_path / "xtmp"
+    (xtmp / ".X11-unix").mkdir(parents=True)
+    lock = xtmp / ".X99-lock"
+    sock = xtmp / ".X11-unix" / "X99"
+    sock.write_text("")
+    proc = None
+    if fake_xvfb:
+        fake = tmp_path / "Xvfb"
+        # Linux names a script's process after the script, so this one
+        # reads as an Xvfb to ps.
+        fake.write_text("#!/bin/sh\nsleep 30 &\nwait\n")
+        fake.chmod(0o755)
+        proc = subprocess.Popen([str(fake), "30"])
+        lock_text = f"{proc.pid:>10}\n"
+    lock.write_text(lock_text)
+    env = dict(os.environ, DISPLAY=":99", MT4_XTMP=str(xtmp))
+    try:
+        result = subprocess.run(
+            ["sh", "-c", "set -eu\n" + _block("xlock") + "\nexit 0\n"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        if proc:
+            proc.kill()
+            proc.wait()
+    return result, lock, sock
+
+
+def test_a_stale_x_lock_and_socket_are_removed(tmp_path):
+    result, lock, sock = _xlock_run(tmp_path, "    999999\n")
+    assert result.returncode == 0, result.stderr
+    assert not lock.exists()
+    assert not sock.exists()
+
+
+def test_a_lock_whose_pid_is_another_process_is_removed(tmp_path):
+    # The pid exists but is not an Xvfb: the new pid namespace reused it.
+    result, lock, sock = _xlock_run(tmp_path, f"{os.getpid():>10}\n")
+    assert result.returncode == 0, result.stderr
+    assert not lock.exists()
+    assert not sock.exists()
+
+
+@pytest.mark.parametrize("text", ["", "garbage\n", "-1\n"])
+def test_an_unreadable_lock_is_removed(tmp_path, text):
+    result, lock, sock = _xlock_run(tmp_path, text)
+    assert result.returncode == 0, result.stderr
+    assert not lock.exists()
+    assert not sock.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="ps names a script by its interpreter off Linux")
+def test_a_live_xvfb_keeps_its_lock_and_socket(tmp_path):
+    result, lock, sock = _xlock_run(tmp_path, "", fake_xvfb=True)
+    assert result.returncode == 0, result.stderr
+    assert lock.exists()
+    assert sock.exists()
+
+
+def test_the_xlock_block_runs_before_xvfb_starts():
+    text = (ROOT / "entrypoint.sh").read_text()
+    assert text.index("# xlock-end") < text.index('Xvfb "$DISPLAY"')
