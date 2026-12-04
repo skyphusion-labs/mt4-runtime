@@ -130,7 +130,7 @@ move through 6081 left the pointer where it was, the same move through
 6080 moved it, measured before the unix socket change). The view viewer also runs with `-nosel`, so the clipboard
 does not reach it (from the x11vnc manual; not measured).
 
-The page asks for a password. x11vnc runs with `-rfbport 0` and `-localhost`, so it has no TCP
+The page asks for a password. x11vnc runs with `-rfbport 0 -rfbportv6 -1 -noipv6`, so it has no TCP
 listener: it listens on a unix socket in `/var/run/mt4/vnc`, a folder that only
 `trader` can enter (mode 0700), and websockify binds `127.0.0.1` and
 passes each connection to that socket. Each viewer has its own password,

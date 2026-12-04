@@ -14,6 +14,7 @@ step is known to work for the user it is meant for.
 """
 
 import base64
+import ipaddress
 import os
 import socket
 import subprocess
@@ -31,28 +32,62 @@ VIEWERS = {
 OTHER = "nobody"
 
 
-def read_frames(sock, want):
-    """Collect the payload of unmasked server frames until `want` bytes."""
-    data = b""
-    buf = b""
-    while len(data) < want:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        buf += chunk
-        while len(buf) >= 2:
-            length = buf[1] & 0x7F
-            head = 2
-            if length == 126:
-                if len(buf) < 4:
-                    break
-                length = int.from_bytes(buf[2:4], "big")
-                head = 4
-            if len(buf) < head + length:
-                break
-            data += buf[head : head + length]
-            buf = buf[head + length :]
-    return data
+class Frames:
+    """Read WebSocket frames from a socket, keeping bytes that arrive early.
+
+    Only binary data frames (opcode 2) and continuations count as payload.
+    A ping or pong is skipped. A close frame ends the exchange: it is raised
+    with its status and reason, never read as RFB data. Server frames are not
+    masked, so a masked one is a protocol error.
+    """
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = b""
+
+    def _need(self, count):
+        while len(self.buf) < count:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise SystemExit(f"socket closed with {len(self.buf)} bytes of a frame")
+            self.buf += chunk
+
+    def frame(self):
+        self._need(2)
+        opcode = self.buf[0] & 0x0F
+        if self.buf[1] & 0x80:
+            raise SystemExit("server frame is masked")
+        length = self.buf[1] & 0x7F
+        head = 2
+        if length == 126:
+            self._need(4)
+            length = int.from_bytes(self.buf[2:4], "big")
+            head = 4
+        elif length == 127:
+            self._need(10)
+            length = int.from_bytes(self.buf[2:10], "big")
+            head = 10
+        self._need(head + length)
+        payload = self.buf[head : head + length]
+        self.buf = self.buf[head + length :]
+        return opcode, payload
+
+    def read(self, want):
+        """Exactly `want` bytes of binary payload, or raise."""
+        data = b""
+        while len(data) < want:
+            opcode, payload = self.frame()
+            if opcode == 0x8:
+                code = int.from_bytes(payload[:2], "big") if len(payload) >= 2 else None
+                raise SystemExit(f"server closed the WebSocket: code {code}, reason {payload[2:]!r}")
+            if opcode in (0x9, 0xA):
+                continue
+            if opcode not in (0x0, 0x2):
+                raise SystemExit(f"unexpected frame opcode {opcode}")
+            data += payload
+        if len(data) > want:
+            raise SystemExit(f"{len(data)} bytes where {want} were expected: {data!r}")
+        return data
 
 
 def send_frame(sock, payload):
@@ -63,15 +98,15 @@ def send_frame(sock, payload):
 
 def security_types(sock):
     """The RFB security types a server offers, after the version exchange."""
-    banner = read_frames(sock, 12)
+    frames = Frames(sock)
+    banner = frames.read(12)
     if not banner.startswith(b"RFB 003."):
         raise SystemExit(f"no RFB banner: {banner!r}")
     send_frame(sock, b"RFB 003.008\n")
-    # Frames may split or join the reply: ask for a count, then the types.
-    got = read_frames(sock, 2)
-    count = got[0]
-    types = list(got[1 : 1 + count])
-    return types
+    count = frames.read(1)[0]
+    if count == 0:
+        raise SystemExit("server refused the connection (no security types)")
+    return list(frames.read(count))
 
 
 def child_ws(port, origin):
@@ -109,11 +144,17 @@ def child_unix(path):
 
 
 def child_tcp(port):
-    try:
-        socket.create_connection(("127.0.0.1", port), timeout=3).close()
-    except OSError:
-        return 1
-    return 0
+    """0 when anything accepts on `port`, over IPv4 or IPv6 loopback."""
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            sock = socket.socket(family)
+            sock.settimeout(3)
+            sock.connect((host, port))
+            sock.close()
+        except OSError:
+            continue
+        return 0
+    return 1
 
 
 def listeners():
@@ -131,7 +172,8 @@ def listeners():
                     raw = bytes.fromhex(addr)[::-1]
                     host = ".".join(str(b) for b in raw)
                 else:
-                    host = "v6:" + addr
+                    words = [bytes.fromhex(addr[i : i + 8])[::-1] for i in range(0, 32, 8)]
+                    host = "[" + str(ipaddress.IPv6Address(b"".join(words))) + "]"
                 found.add(f"{host}:{int(port, 16)}")
     return found
 
@@ -173,7 +215,40 @@ def check(name, ok, detail=""):
         failures.append(name)
 
 
+def selftest():
+    """Show the instruments can go red before they judge the container."""
+    # The frame reader: a good reply, a split one, a close frame, a bad count.
+    def feed(raw):
+        a, b = socket.socketpair()
+        a.sendall(raw)
+        a.close()
+        return Frames(b)
+
+    ok = feed(b"\x82\x02\x01\x02").read(2) == b"\x01\x02"
+    ok = ok and feed(b"\x82\x01\x01\x82\x01\x02").read(2) == b"\x01\x02"
+    check("selftest: the frame reader reads a whole and a split reply", ok)
+    try:
+        feed(b"\x88\x0f\x03\xe8Target closed").read(1)
+        raised = False
+    except SystemExit as exc:
+        raised = "Target closed" in str(exc)
+    check("selftest: a close frame is raised, never read as data", raised)
+    # A listener on IPv6 loopback must show up in both the probe and the table.
+    try:
+        srv = socket.socket(socket.AF_INET6)
+        srv.bind(("::1", 0))
+        srv.listen(1)
+    except OSError as exc:
+        print(f"note selftest: no IPv6 loopback here, so the IPv6 probes are unproven ({exc})")
+        return
+    port = srv.getsockname()[1]
+    check("selftest: the TCP probe sees an IPv6 loopback listener", run("trader", "tcp", str(port)).returncode == 0)
+    check("selftest: the listener table shows an IPv6 loopback listener", f"[::1]:{port}" in listeners())
+    srv.close()
+
+
 def main():
+    selftest()
     # 1. The display, for trader (works) and another uid (refused).
     deadline = time.time() + 90
     while time.time() < deadline:
@@ -223,10 +298,13 @@ def main():
         for who in ("trader", OTHER):
             res = run(who, "ws", str(port), origin)
             check(f"{name}: {who} on {port} is asked for a password", res.returncode == 0, res.stdout + res.stderr)
-        for tcp in (5900, 5901):
-            check(f"nothing listens on TCP {tcp}", run("trader", "tcp", str(tcp)).returncode == 1)
-    want = {"127.0.0.1:6080", "127.0.0.1:6081"}
     got = listeners()
+    for tcp in (5900, 5901):
+        # Connect over IPv4 and IPv6, and read the kernel table for any address.
+        check(f"nothing accepts on TCP {tcp}", run("trader", "tcp", str(tcp)).returncode == 1)
+        bound = sorted(a for a in got if a.endswith(f":{tcp}"))
+        check(f"nothing is bound to TCP {tcp} on any address", not bound, str(bound))
+    want = {"127.0.0.1:6080", "127.0.0.1:6081"}
     check("the only TCP listeners are the two viewer ports on loopback", got == want, str(sorted(got)))
     st = os.stat(VNC_DIR)
     check(

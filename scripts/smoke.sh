@@ -11,6 +11,8 @@ command -v xauth
 # The viewers need a unix socket on both sides and a password file.
 x11vnc -help 2>&1 | grep -q -e '-unixsock'
 x11vnc -help 2>&1 | grep -q -e '-passwdfile'
+x11vnc -help 2>&1 | grep -q -e '-rfbportv6'
+x11vnc -help 2>&1 | grep -q -e '-noipv6'
 websockify --help 2>&1 | grep -q -e '--unix-target'
 test -f /opt/novnc/vnc.html
 test -f /opt/novnc/defaults.json

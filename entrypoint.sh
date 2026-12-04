@@ -176,7 +176,8 @@ echo $! >/var/run/mt4/openbox.pid
 
 # vnc-begin
 # A browser view of the display. x11vnc listens on a unix socket in a
-# folder only trader can enter (0700), with TCP off (-rfbport 0), and asks
+# folder only trader can enter (0700), with TCP off on IPv4 and IPv6
+# (-rfbport 0 -rfbportv6 -1 -noipv6), and asks
 # for a password.
 # websockify listens on loopback and passes each connection to that
 # socket. The folder also holds one password file per viewer, 0600, new on
@@ -219,7 +220,7 @@ start_vnc() {
       # $3 is a constant, empty or "-viewonly -nosel", and must split.
       # shellcheck disable=SC2086
       x11vnc -display "$DISPLAY" -auth "$XAUTHORITY" -unixsock "$vncdir/$1.sock" \
-        -rfbport 0 -localhost \
+        -rfbport 0 -rfbportv6 -1 -noipv6 \
         -passwdfile "$vncdir/$1.password" -shared -forever \
         -quiet $3 >>"$HOME/log/x11vnc-$1.log" 2>&1 &
       vnc=$!

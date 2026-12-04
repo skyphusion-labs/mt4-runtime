@@ -647,7 +647,10 @@ def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
         assert f"-auth {tmp_path / 'cookie'}" in call
         # No -nopw and no TCP port: a unix socket and a password file.
         assert "-nopw" not in call.split()
-        assert "-rfbport 0" in call and "-localhost" in call.split()
+        # No TCP listener of any family. -localhost is not used: it only
+        # shapes a TCP listener, and a unix peer must not meet an allow list.
+        assert "-rfbport 0" in call and "-rfbportv6 -1" in call and "-noipv6" in call.split()
+        assert "-localhost" not in call.split()
         assert "-passwdfile" in call
     base = "websockify --web /opt/novnc --auth-plugin ExpectOrigin --auth-source "
     control_cmd = (
