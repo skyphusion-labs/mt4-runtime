@@ -103,6 +103,35 @@ case "${MT4_VNC:-off}" in
 esac
 # vnc-check-end
 
+# xlock-begin
+# A restart keeps the container's writable layer, so the lock and socket
+# of the last Xvfb are still there, and Xvfb treats a lock as live when
+# the pid in it exists. In a new pid namespace that low pid can belong to
+# any other process, so Xvfb refuses to start. Remove the pair unless the
+# pid in the lock is a running Xvfb. MT4_XTMP is the folder that holds
+# them (/tmp); it is only set by the tests.
+xtmp="${MT4_XTMP:-/tmp}"
+xnum="${DISPLAY#:}"
+xnum="${xnum%%.*}"
+xlock="$xtmp/.X${xnum}-lock"
+xlive=0
+if [ -f "$xlock" ]; then
+  xpid=$(tr -d ' \t\r\n' <"$xlock" 2>/dev/null || true)
+  case "$xpid" in
+    '' | *[!0-9]*) ;;
+    *)
+      xcomm=$(ps -p "$xpid" -o comm= 2>/dev/null || true)
+      if [ "${xcomm##*/}" = "Xvfb" ]; then
+        xlive=1
+      fi
+      ;;
+  esac
+fi
+if [ "$xlive" -eq 0 ]; then
+  rm -f "$xlock" "$xtmp/.X11-unix/X${xnum}"
+fi
+# xlock-end
+
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp >"$HOME/log/xvfb.log" 2>&1 &
 echo $! >/var/run/mt4/xvfb.pid
 

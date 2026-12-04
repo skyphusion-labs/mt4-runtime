@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+A container restart no longer blocks Xvfb. The entrypoint removes the
+previous run's `/tmp/.X99-lock` and `/tmp/.X11-unix/X99` before it starts
+Xvfb, unless the pid in the lock is a running Xvfb (a bare pid check is
+not enough: a new pid namespace reuses low pids).
+
 Optional Expert, startup-file and sidecar hooks. `MT4_EXPERT_SOURCE`
 compiles a mounted Expert with MetaEditor under Wine and trusts only a
 fresh `.ex4` and a 0-error log. Every hook start writes a startup file
