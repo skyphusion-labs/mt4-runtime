@@ -116,6 +116,26 @@ def child_tcp(port):
     return 0
 
 
+def listeners():
+    """Every TCP listening address from /proc/net/tcp and tcp6, as host:port."""
+    found = set()
+    for path, width in (("/proc/net/tcp", 8), ("/proc/net/tcp6", 32)):
+        with open(path) as fh:
+            next(fh)
+            for line in fh:
+                fields = line.split()
+                if fields[3] != "0A":
+                    continue
+                addr, port = fields[1].split(":")
+                if width == 8:
+                    raw = bytes.fromhex(addr)[::-1]
+                    host = ".".join(str(b) for b in raw)
+                else:
+                    host = "v6:" + addr
+                found.add(f"{host}:{int(port, 16)}")
+    return found
+
+
 def run(user, *args, env=None):
     cmd = [sys.executable, "-I", __file__, *args]
     return subprocess.run(
@@ -189,6 +209,9 @@ def main():
         while time.time() < deadline and not os.path.exists(sock):
             time.sleep(1)
         check(f"{name}: trader reaches the socket", run("trader", "unix", sock).returncode == 0)
+        # Through websockify the socket must also carry a whole RFB exchange.
+        res = run("trader", "ws", str(port), origin)
+        check(f"{name}: the socket works through websockify", res.returncode == 0, res.stdout + res.stderr)
         check(f"{name}: another uid cannot reach the socket", run(OTHER, "unix", sock).returncode != 0)
         pw = f"{VNC_DIR}/{name}.password"
         check(
@@ -202,6 +225,15 @@ def main():
             check(f"{name}: {who} on {port} is asked for a password", res.returncode == 0, res.stdout + res.stderr)
         for tcp in (5900, 5901):
             check(f"nothing listens on TCP {tcp}", run("trader", "tcp", str(tcp)).returncode == 1)
+    want = {"127.0.0.1:6080", "127.0.0.1:6081"}
+    got = listeners()
+    check("the only TCP listeners are the two viewer ports on loopback", got == want, str(sorted(got)))
+    st = os.stat(VNC_DIR)
+    check(
+        "the viewer folder is 0700 and trader's",
+        st.st_mode & 0o777 == 0o700 and st.st_uid == 1000,
+        oct(st.st_mode & 0o777),
+    )
     if failures:
         print("authcheck failed: " + ", ".join(failures))
         return 1

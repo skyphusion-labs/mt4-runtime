@@ -645,9 +645,9 @@ def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
     for call in vnc:
         assert "-display :99" in call
         assert f"-auth {tmp_path / 'cookie'}" in call
-        # No open port and no -nopw: a unix socket and a password file.
+        # No -nopw and no TCP port: a unix socket and a password file.
         assert "-nopw" not in call.split()
-        assert "-rfbport" not in call and "-localhost" not in call
+        assert "-rfbport 0" in call and "-localhost" in call.split()
         assert "-passwdfile" in call
     base = "websockify --web /opt/novnc --auth-plugin ExpectOrigin --auth-source "
     control_cmd = (
@@ -659,7 +659,7 @@ def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
         assert call in (control_cmd, view_cmd)
     if "control" in expected:
         assert any(
-            f"-unixonly {vncdir}/control.sock" in c and "-viewonly" not in c and "-nosel" not in c
+            f"-unixsock {vncdir}/control.sock" in c and "-viewonly" not in c and "-nosel" not in c
             for c in vnc
         )
         # The control socket never takes the view page's origin.
@@ -667,7 +667,7 @@ def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
         assert VIEW_ORIGIN not in control_cmd
     if "view" in expected:
         assert any(
-            c.endswith("-viewonly -nosel") and f"-unixonly {vncdir}/view.sock" in c for c in vnc
+            c.endswith("-viewonly -nosel") and f"-unixsock {vncdir}/view.sock" in c for c in vnc
         )
         assert view_cmd in web
     # Each viewer has its own 8 character password, readable by the owner only.
@@ -863,7 +863,9 @@ def test_xauth_block_makes_a_private_cookie(tmp_path):
     bin_dir.mkdir()
     # Stands in for xauth: keeps its stdin and its arguments apart.
     (bin_dir / "xauth").write_text(
-        '#!/bin/sh\ncat > "$STUB_IN"\nprintf "%s\\n" "$*" > "$STUB_ARGS"\n'
+        '#!/bin/sh\n'
+        'case "$*" in *" list") echo "host:99 MIT-MAGIC-COOKIE-1 00"; exit 0 ;; esac\n'
+        'cat > "$STUB_IN"\nprintf "%s\\n" "$*" > "$STUB_ARGS"\n'
     )
     (bin_dir / "xauth").chmod(0o755)
     env = dict(os.environ)
@@ -896,3 +898,31 @@ def test_xvfb_takes_the_cookie_and_stays_off_tcp():
     # The viewers never run without a password.
     viewers = text[text.index("# vnc-begin") : text.index("# vnc-end")]
     assert "-nopw" not in viewers.replace("is -nopw", "")
+
+
+def test_an_empty_cookie_file_stops_the_start(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # An xauth that writes nothing and lists nothing.
+    (bin_dir / "xauth").write_text("#!/bin/sh\ncat >/dev/null 2>&1 || true\nexit 0\n")
+    (bin_dir / "xauth").chmod(0o755)
+    env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", HOME=str(home), DISPLAY=":99")
+    env.pop("XAUTHORITY", None)
+    script = "set -eu\n" + _block("xauth") + "\necho STARTED\n"
+    result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "STARTED" not in result.stdout
+    assert "no entry" in result.stderr
+
+
+def test_a_stale_viewer_folder_goes_even_with_the_viewers_off(tmp_path):
+    run_dir = tmp_path / "run"
+    (run_dir / "vnc").mkdir(parents=True)
+    (run_dir / "vnc" / "control.password").write_text("old")
+    block = _block("vnc").replace("/var/run/mt4", str(run_dir))
+    env = dict(os.environ, HOME=str(tmp_path), DISPLAY=":99", MT4_VNC="off")
+    result = subprocess.run(["sh", "-c", "set -eu\n" + block], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert not (run_dir / "vnc").exists()

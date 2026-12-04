@@ -130,14 +130,16 @@ move through 6081 left the pointer where it was, the same move through
 6080 moved it, measured before the unix socket change). The view viewer also runs with `-nosel`, so the clipboard
 does not reach it (from the x11vnc manual; not measured).
 
-The page asks for a password. x11vnc does not listen on TCP: it
-listens on a unix socket in `/var/run/mt4/vnc`, a folder that only
+The page asks for a password. x11vnc runs with `-rfbport 0` and `-localhost`, so it has no TCP
+listener: it listens on a unix socket in `/var/run/mt4/vnc`, a folder that only
 `trader` can enter (mode 0700), and websockify binds `127.0.0.1` and
 passes each connection to that socket. Each viewer has its own password,
 an 8 character random string (the most the VNC password scheme uses),
 made at every container start and kept in the same folder as
 `control.password` and `view.password`, mode 0600, owned by `trader`. It
-is never printed or logged. To read one:
+is never printed or logged. There is no lockout behind an 8 character
+password, so the Access application on the route stays the main gate. To
+read one:
 
     docker exec -u trader <container> cat /var/run/mt4/vnc/control.password
 
@@ -161,14 +163,17 @@ The display takes an X cookie (MIT-MAGIC-COOKIE-1). The entrypoint makes
 a new one at every start with `xauth`, in `/home/trader/.Xauthority`
 (mode 0600, owned by `trader`), starts Xvfb with `-auth` on that file and
 no TCP (`-nolisten tcp`), and exports `XAUTHORITY` to the window manager,
-Wine, x11vnc and any sidecar. `MT4_XAUTHORITY` moves the file.
+Wine, x11vnc and any sidecar. `MT4_XAUTHORITY` moves the file. A process started with `docker exec`
+does not get the entrypoint's `XAUTHORITY`: set it to that file, as
+`trader`, to use the display from a shell. The start stops if the cookie
+file has no entry, so the display never starts without one.
 
 | Who | Display `:99` | Viewer on 6080 or 6081 |
 | --- | --- | --- |
 | `trader` (the terminal, its Experts, sidecars) | yes, with the cookie | yes, with the viewer password |
 | another uid in the container | no: it cannot read the cookie | the page loads and asks for a password; it cannot read the password file or open the socket |
 | `root` in the container | yes: root can read any file | yes |
-| another container in the same network namespace (an ACI group, or `--network host`) | no: the X socket is not shared | the websockify port on loopback is reachable, and it asks for the password |
+| another container in the same network namespace (an ACI group, or `--network host`) | no: it can reach Xvfb's abstract socket, which the network namespace shares, but it has no cookie | the websockify port on loopback is reachable, and it asks for the password |
 
 An image built on this one may add another uid. That uid cannot use the
 display or read the password, so the single-user setup is no longer the

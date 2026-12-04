@@ -143,6 +143,12 @@ rm -f "$XAUTHORITY" "$XAUTHORITY-c" "$XAUTHORITY-l"
 printf 'add %s . %s\n' "$DISPLAY" "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" |
   xauth -q -f "$XAUTHORITY" source -
 chmod 0600 "$XAUTHORITY"
+# A cookie file with no entry would let local clients in without one, so
+# the start stops unless the file holds exactly one.
+if [ "$(xauth -f "$XAUTHORITY" list 2>/dev/null | grep -c .)" -ne 1 ]; then
+  echo "the display cookie file has no entry; not starting an open display" >&2
+  exit 1
+fi
 # xauth-end
 
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp -auth "$XAUTHORITY" >"$HOME/log/xvfb.log" 2>&1 &
@@ -170,7 +176,8 @@ echo $! >/var/run/mt4/openbox.pid
 
 # vnc-begin
 # A browser view of the display. x11vnc listens on a unix socket in a
-# folder only trader can enter (0700), not on TCP, and asks for a password.
+# folder only trader can enter (0700), with TCP off (-rfbport 0), and asks
+# for a password.
 # websockify listens on loopback and passes each connection to that
 # socket. The folder also holds one password file per viewer, 0600, new on
 # every start of the container and never written to a log. The viewer page
@@ -184,8 +191,9 @@ echo $! >/var/run/mt4/openbox.pid
 # is emptied before the next start.
 rm -f /var/run/mt4/vnc-*.pid
 vncdir=/var/run/mt4/vnc
+# A folder left by an earlier start goes in every mode.
+rm -rf "$vncdir"
 if [ "${MT4_VNC:-off}" != "off" ]; then
-  rm -rf "$vncdir"
   (umask 077 && mkdir "$vncdir")
   chmod 0700 "$vncdir"
 fi
@@ -210,7 +218,8 @@ start_vnc() {
       rm -f "$vncdir/$1.sock"
       # $3 is a constant, empty or "-viewonly -nosel", and must split.
       # shellcheck disable=SC2086
-      x11vnc -display "$DISPLAY" -auth "$XAUTHORITY" -unixonly "$vncdir/$1.sock" \
+      x11vnc -display "$DISPLAY" -auth "$XAUTHORITY" -unixsock "$vncdir/$1.sock" \
+        -rfbport 0 -localhost \
         -passwdfile "$vncdir/$1.password" -shared -forever \
         -quiet $3 >>"$HOME/log/x11vnc-$1.log" 2>&1 &
       vnc=$!
