@@ -603,6 +603,7 @@ def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
     run_dir.mkdir()
     (run_dir / "vnc-stale.pid").write_text("1\n")
     block = _block("vnc").replace("/var/run/mt4", str(run_dir))
+    vncdir = run_dir / "vnc"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name in ("x11vnc", "websockify"):
@@ -616,6 +617,7 @@ def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
         PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
         HOME=str(home),
         DISPLAY=":99",
+        XAUTHORITY=str(tmp_path / "cookie"),
         MT4_VNC=mode,
         MT4_VNC_ORIGIN_CONTROL=f"{ORIGIN} https://other.example.com",
         MT4_VNC_ORIGIN_VIEW=VIEW_ORIGIN,
@@ -641,23 +643,47 @@ def test_vnc_starts_the_viewers_asked_for_on_loopback(tmp_path, mode, expected):
     web = sorted(c for c in calls if c.startswith("websockify "))
     assert len(vnc) == len(expected) and len(web) == len(expected)
     for call in vnc:
-        assert "-localhost" in call.split()
         assert "-display :99" in call
+        assert f"-auth {tmp_path / 'cookie'}" in call
+        # No open port and no -nopw: a unix socket and a password file.
+        assert "-nopw" not in call.split()
+        assert "-rfbport" not in call and "-localhost" not in call
+        assert "-passwdfile" in call
     base = "websockify --web /opt/novnc --auth-plugin ExpectOrigin --auth-source "
-    control_cmd = f"{base}{ORIGIN} https://other.example.com 127.0.0.1:6080 127.0.0.1:5900"
-    view_cmd = f"{base}{VIEW_ORIGIN} 127.0.0.1:6081 127.0.0.1:5901"
+    control_cmd = (
+        f"{base}{ORIGIN} https://other.example.com "
+        f"--unix-target {vncdir}/control.sock 127.0.0.1:6080"
+    )
+    view_cmd = f"{base}{VIEW_ORIGIN} --unix-target {vncdir}/view.sock 127.0.0.1:6081"
     for call in web:
         assert call in (control_cmd, view_cmd)
     if "control" in expected:
         assert any(
-            "-rfbport 5900" in c and "-viewonly" not in c and "-nosel" not in c for c in vnc
+            f"-unixonly {vncdir}/control.sock" in c and "-viewonly" not in c and "-nosel" not in c
+            for c in vnc
         )
         # The control socket never takes the view page's origin.
         assert control_cmd in web
         assert VIEW_ORIGIN not in control_cmd
     if "view" in expected:
-        assert any(c.endswith("-viewonly -nosel") and "-rfbport 5901" in c for c in vnc)
+        assert any(
+            c.endswith("-viewonly -nosel") and f"-unixonly {vncdir}/view.sock" in c for c in vnc
+        )
         assert view_cmd in web
+    # Each viewer has its own 8 character password, readable by the owner only.
+    if expected:
+        assert vncdir.stat().st_mode & 0o777 == 0o700
+    else:
+        assert not vncdir.exists()
+    for name in expected:
+        pw = vncdir / f"{name}.password"
+        assert pw.stat().st_mode & 0o777 == 0o600
+        secret = pw.read_text()
+        assert len(secret) == 8 and secret.isalnum()
+        # The password is in no command line.
+        assert secret not in "\n".join(calls)
+    if len(expected) == 2:
+        assert (vncdir / "control.password").read_text() != (vncdir / "view.password").read_text()
 
 
 def test_root_hands_over_as_trader(tmp_path):
@@ -728,6 +754,7 @@ def test_a_viewer_that_keeps_failing_backs_off_and_caps_its_log(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     block = _block("vnc").replace("/var/run/mt4", str(run_dir))
+    vncdir = run_dir / "vnc"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "x11vnc").write_text("#!/bin/sh\nexit 1\n")
@@ -827,3 +854,45 @@ def test_a_live_xvfb_keeps_its_lock_and_socket(tmp_path):
 def test_the_xlock_block_runs_before_xvfb_starts():
     text = (ROOT / "entrypoint.sh").read_text()
     assert text.index("# xlock-end") < text.index('Xvfb "$DISPLAY"')
+
+
+def test_xauth_block_makes_a_private_cookie(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Stands in for xauth: keeps its stdin and its arguments apart.
+    (bin_dir / "xauth").write_text(
+        '#!/bin/sh\ncat > "$STUB_IN"\nprintf "%s\\n" "$*" > "$STUB_ARGS"\n'
+    )
+    (bin_dir / "xauth").chmod(0o755)
+    env = dict(os.environ)
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
+        HOME=str(home),
+        DISPLAY=":99",
+        STUB_IN=str(tmp_path / "in"),
+        STUB_ARGS=str(tmp_path / "args"),
+    )
+    env.pop("XAUTHORITY", None)
+    script = "set -eu\n" + _block("xauth") + '\nprintf "%s" "$XAUTHORITY"\n'
+    result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    cookie_file = home / ".Xauthority"
+    assert result.stdout == str(cookie_file)
+    assert cookie_file.stat().st_mode & 0o777 == 0o600
+    line = (tmp_path / "in").read_text().split()
+    assert line[:3] == ["add", ":99", "."] and len(line[3]) == 32
+    # The cookie is on stdin, never in the arguments.
+    assert line[3] not in (tmp_path / "args").read_text()
+
+
+def test_xvfb_takes_the_cookie_and_stays_off_tcp():
+    text = (ROOT / "entrypoint.sh").read_text()
+    assert text.index("# xauth-end") < text.index('Xvfb "$DISPLAY"')
+    start = text.index('Xvfb "$DISPLAY"')
+    line = text[start : text.index("\n", start)]
+    assert '-auth "$XAUTHORITY"' in line and "-nolisten tcp" in line
+    # The viewers never run without a password.
+    viewers = text[text.index("# vnc-begin") : text.index("# vnc-end")]
+    assert "-nopw" not in viewers.replace("is -nopw", "")

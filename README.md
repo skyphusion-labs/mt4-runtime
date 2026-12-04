@@ -126,15 +126,25 @@ On `control` they also share one mouse and one keyboard.
 
 View only is enforced by x11vnc (`-viewonly`), not by the page: input
 sent to the view port is dropped by the server (measured: a pointer
-move through 5901 left the pointer where it was, the same move through
-5900 moved it). The view viewer also runs with `-nosel`, so the clipboard
+move through 6081 left the pointer where it was, the same move through
+6080 moved it, measured before the unix socket change). The view viewer also runs with `-nosel`, so the clipboard
 does not reach it (from the x11vnc manual; not measured).
 
-Both viewers bind `127.0.0.1` only and ask for no password. The container
-publishes no ports, so the only way in from outside is a cloudflared
-route to 6080 or 6081, and whatever guards that route is the only gate.
-Put each route behind its own Cloudflare Access application. A route
-with no Access policy hands the terminal to anyone with the hostname.
+The page asks for a password. x11vnc does not listen on TCP: it
+listens on a unix socket in `/var/run/mt4/vnc`, a folder that only
+`trader` can enter (mode 0700), and websockify binds `127.0.0.1` and
+passes each connection to that socket. Each viewer has its own password,
+an 8 character random string (the most the VNC password scheme uses),
+made at every container start and kept in the same folder as
+`control.password` and `view.password`, mode 0600, owned by `trader`. It
+is never printed or logged. To read one:
+
+    docker exec -u trader <container> cat /var/run/mt4/vnc/control.password
+
+The container publishes no ports, so the only way in from outside is a
+cloudflared route to 6080 or 6081. The password, the Origin check and
+the Access application on that route are three separate gates; keep all
+three. A route with no Access policy leaves only the password.
 
 `control` is full control of a logged-in terminal. Whoever reaches 6080
 can turn AutoTrading on by hand and place orders, past
@@ -145,16 +155,35 @@ account saved in the prefix, and the tunnel token in the environment of
 the running `cloudflared`. Give that route the tightest Access policy you
 have, and give everyone else `view`.
 
-Loopback is shared by everything in the container's network namespace:
-the terminal, its Experts and every sidecar, and on Azure Container
-Instances every container in the same container group. Any of them can
-reach 5900 with no password. Inside this container that is the same user
-already, so it is not a new boundary; an ACI group is wider, and with
-`network_mode: host` (or `--network host`) loopback is the host's, so
-every process on the host can. Keep other containers out of the group,
-do not use host networking with a viewer, or leave `MT4_VNC` off.
-Separate Access apps for 6080 and 6081 let one person drive while
-another only watches. See `examples/cloudflared/config.yml.example`.
+## Who can reach the display and the viewers
+
+The display takes an X cookie (MIT-MAGIC-COOKIE-1). The entrypoint makes
+a new one at every start with `xauth`, in `/home/trader/.Xauthority`
+(mode 0600, owned by `trader`), starts Xvfb with `-auth` on that file and
+no TCP (`-nolisten tcp`), and exports `XAUTHORITY` to the window manager,
+Wine, x11vnc and any sidecar. `MT4_XAUTHORITY` moves the file.
+
+| Who | Display `:99` | Viewer on 6080 or 6081 |
+| --- | --- | --- |
+| `trader` (the terminal, its Experts, sidecars) | yes, with the cookie | yes, with the viewer password |
+| another uid in the container | no: it cannot read the cookie | the page loads and asks for a password; it cannot read the password file or open the socket |
+| `root` in the container | yes: root can read any file | yes |
+| another container in the same network namespace (an ACI group, or `--network host`) | no: the X socket is not shared | the websockify port on loopback is reachable, and it asks for the password |
+
+An image built on this one may add another uid. That uid cannot use the
+display or read the password, so the single-user setup is no longer the
+only thing keeping it out. It still shares loopback, so it can reach
+6080 and 6081 and is asked for the password like anyone else. Do not run
+a viewer with host networking unless you accept that.
+
+The terminal, its Experts and every sidecar run as `trader`, so they can
+read the cookie and the passwords. That is unchanged and is not a
+boundary between them.
+
+`scripts/authcheck.py` checks all of this in a running container (CI runs
+it): another uid is refused on the display, cannot reach the socket or
+read either file, and is asked for a password on both viewer ports, while
+`trader` succeeds at each of the same steps.
 
 Each viewer restarts on its own if x11vnc or websockify exits; it does
 not stop the terminal or the container. A viewer that keeps failing

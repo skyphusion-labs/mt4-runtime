@@ -7,6 +7,11 @@ command -v git
 command -v python3.12
 command -v x11vnc
 command -v websockify
+command -v xauth
+# The viewers need a unix socket on both sides and a password file.
+x11vnc -help 2>&1 | grep -q -e '-unixonly'
+x11vnc -help 2>&1 | grep -q -e '-passwdfile'
+websockify --help 2>&1 | grep -q -e '--unix-target'
 test -f /opt/novnc/vnc.html
 test -f /opt/novnc/defaults.json
 test -f /opt/novnc/mandatory.json
