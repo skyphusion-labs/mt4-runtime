@@ -35,7 +35,9 @@ OTHER = "nobody"
 class Frames:
     """Read WebSocket frames from a socket, keeping bytes that arrive early.
 
-    Only binary data frames (opcode 2) and continuations count as payload.
+    RFB is a byte stream, so frame boundaries carry no meaning: payload left
+    over after one read is kept for the next. Only binary data frames
+    (opcode 2) and continuations count as payload.
     A ping or pong is skipped. A close frame ends the exchange: it is raised
     with its status and reason, never read as RFB data. Server frames are not
     masked, so a masked one is a protocol error.
@@ -44,6 +46,7 @@ class Frames:
     def __init__(self, sock):
         self.sock = sock
         self.buf = b""
+        self.data = b""
 
     def _need(self, count):
         while len(self.buf) < count:
@@ -74,8 +77,7 @@ class Frames:
 
     def read(self, want):
         """Exactly `want` bytes of binary payload, or raise."""
-        data = b""
-        while len(data) < want:
+        while len(self.data) < want:
             opcode, payload = self.frame()
             if opcode == 0x8:
                 code = int.from_bytes(payload[:2], "big") if len(payload) >= 2 else None
@@ -84,9 +86,8 @@ class Frames:
                 continue
             if opcode not in (0x0, 0x2):
                 raise SystemExit(f"unexpected frame opcode {opcode}")
-            data += payload
-        if len(data) > want:
-            raise SystemExit(f"{len(data)} bytes where {want} were expected: {data!r}")
+            self.data += payload
+        data, self.data = self.data[:want], self.data[want:]
         return data
 
 
@@ -226,7 +227,10 @@ def selftest():
 
     ok = feed(b"\x82\x02\x01\x02").read(2) == b"\x01\x02"
     ok = ok and feed(b"\x82\x01\x01\x82\x01\x02").read(2) == b"\x01\x02"
-    check("selftest: the frame reader reads a whole and a split reply", ok)
+    # A count and its types in one frame, read as two reads, as RFB does.
+    both = feed(b"\x82\x02\x01\x02")
+    ok = ok and both.read(1) == b"\x01" and both.read(1) == b"\x02"
+    check("selftest: the frame reader reads a whole, a split and a joined reply", ok)
     try:
         feed(b"\x88\x0f\x03\xe8Target closed").read(1)
         raised = False
