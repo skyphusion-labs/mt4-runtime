@@ -36,6 +36,25 @@ jobs:
       - name: Smoke test
         run: docker run --rm --entrypoint /opt/mt4-runtime/scripts/smoke.sh mt4-runtime:ci
 
+      - name: Display and viewer access
+        run: |
+          docker run -d --name auth-check \
+            -e MT4_INSTALL=0 -e MT4_REQUIRE_TERMINAL=0 -e MT4_VNC=both \
+            -e MT4_VNC_ORIGIN_CONTROL=https://control.example.com \
+            -e MT4_VNC_ORIGIN_VIEW=https://view.example.com \
+            mt4-runtime:ci
+          status=0
+          docker exec \
+            -e MT4_VNC_ORIGIN_CONTROL=https://control.example.com \
+            -e MT4_VNC_ORIGIN_VIEW=https://view.example.com \
+            auth-check python3 /opt/mt4-runtime/scripts/authcheck.py || status=$?
+          if [ "$status" -ne 0 ]; then
+            docker logs auth-check || true
+            docker exec auth-check sh -c 'tail -n 20 /home/trader/log/*.log' || true
+          fi
+          docker rm -f auth-check
+          exit "$status"
+
       - name: Install the terminal
         run: docker run --rm --security-opt seccomp=seccomp/wine.json -e MT4_INSTALL_ONLY=1 mt4-runtime:ci
 

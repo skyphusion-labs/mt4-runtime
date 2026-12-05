@@ -33,9 +33,8 @@ case "${MT4_VNC:-off}" in
     exit 2
     ;;
 esac
-# websockify does not check Origin and x11vnc asks for no password, so
-# without an Origin check any page the viewer's browser opens could drive
-# the socket with the Access cookie. Each viewer has its own list, so the
+# websockify does not check Origin, so without an Origin check any page
+# the viewer's browser opens could drive the socket with the Access cookie. Each viewer has its own list, so the
 # control socket never accepts the view page's origin: the two hostnames
 # are same-site, so SameSite cannot keep them apart.
 # MT4_VNC_ORIGIN_CONTROL and MT4_VNC_ORIGIN_VIEW are the allowed origins,
@@ -132,7 +131,27 @@ if [ "$xlive" -eq 0 ]; then
 fi
 # xlock-end
 
-Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp >"$HOME/log/xvfb.log" 2>&1 &
+# xauth-begin
+# The display takes a cookie, so a connection needs the cookie file. A new
+# cookie on every start, in a file only trader can read. The cookie goes in
+# on stdin, not on a command line other users could list. XAUTHORITY is
+# exported, so the window manager, Wine, x11vnc and any sidecar find it.
+XAUTHORITY="${MT4_XAUTHORITY:-$HOME/.Xauthority}"
+export XAUTHORITY
+rm -f "$XAUTHORITY" "$XAUTHORITY-c" "$XAUTHORITY-l"
+(umask 077 && : >"$XAUTHORITY")
+printf 'add %s . %s\n' "$DISPLAY" "$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')" |
+  xauth -q -f "$XAUTHORITY" source -
+chmod 0600 "$XAUTHORITY"
+# A cookie file with no entry would let local clients in without one, so
+# the start stops unless the file holds exactly one.
+if [ "$(xauth -f "$XAUTHORITY" list 2>/dev/null | grep -c .)" -ne 1 ]; then
+  echo "the display cookie file has no entry; not starting an open display" >&2
+  exit 1
+fi
+# xauth-end
+
+Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp -auth "$XAUTHORITY" >"$HOME/log/xvfb.log" 2>&1 &
 echo $! >/var/run/mt4/xvfb.pid
 
 ready=0
@@ -156,17 +175,35 @@ openbox >"$HOME/log/openbox.log" 2>&1 &
 echo $! >/var/run/mt4/openbox.pid
 
 # vnc-begin
-# A browser view of the display. x11vnc and websockify both bind loopback
-# only and ask for no password: the only way in from outside is a tunnel
-# route, and whatever guards that route (Cloudflare Access) is the only
-# gate. Each viewer runs in a loop, so a crash brings it back and never
-# takes the terminal down with it. control: 5900, web 6080.
-# view (x11vnc -viewonly -nosel: no input, no clipboard): 5901, web 6081.
+# A browser view of the display. x11vnc listens on a unix socket in a
+# folder only trader can enter (0700), with TCP off on IPv4 and IPv6
+# (-rfbport 0 -rfbportv6 -1 -noipv6), and asks
+# for a password.
+# websockify listens on loopback and passes each connection to that
+# socket. The folder also holds one password file per viewer, 0600, new on
+# every start of the container and never written to a log. The viewer page
+# asks for it. The Origin check and the tunnel route (Cloudflare Access)
+# are the outer gates. Each viewer runs in a loop, so a crash brings it
+# back and never takes the terminal down with it. control: web 6080.
+# view (x11vnc -viewonly -nosel: no input, no clipboard): web 6081.
 # The loop writes the x11vnc and websockify pids to vnc-<name>.pid on
 # every start, so the healthcheck sees the viewer, not the loop. A viewer
 # that keeps failing backs off from 2 to 60 seconds, and a log over 1 MB
 # is emptied before the next start.
 rm -f /var/run/mt4/vnc-*.pid
+vncdir=/var/run/mt4/vnc
+# A folder left by an earlier start goes in every mode.
+rm -rf "$vncdir"
+if [ "${MT4_VNC:-off}" != "off" ]; then
+  (umask 077 && mkdir "$vncdir")
+  chmod 0700 "$vncdir"
+fi
+# The viewer password: 8 letters and digits, the most the VNC password
+# scheme uses. Written with mode 0600 from the start.
+vnc_password() {
+  (umask 077 && LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 8 >"$1")
+  chmod 0600 "$1"
+}
 vnc_log_cap() {
   if [ -f "$1" ] && [ "$(wc -c <"$1")" -gt 1048576 ]; then
     : >"$1"
@@ -179,14 +216,18 @@ start_vnc() {
       vnc_log_cap "$HOME/log/x11vnc-$1.log"
       vnc_log_cap "$HOME/log/novnc-$1.log"
       vnc_log_cap "$HOME/log/vnc.log"
-      # $4 is a constant, empty or "-viewonly -nosel", and must split.
+      rm -f "$vncdir/$1.sock"
+      # $3 is a constant, empty or "-viewonly -nosel", and must split.
       # shellcheck disable=SC2086
-      x11vnc -display "$DISPLAY" -localhost -rfbport "$2" -shared -forever \
-        -nopw -quiet $4 >>"$HOME/log/x11vnc-$1.log" 2>&1 &
+      x11vnc -display "$DISPLAY" -auth "$XAUTHORITY" -unixsock "$vncdir/$1.sock" \
+        -rfbport 0 -rfbportv6 -1 -noipv6 \
+        -passwdfile "$vncdir/$1.password" -shared -forever \
+        -quiet $3 >>"$HOME/log/x11vnc-$1.log" 2>&1 &
       vnc=$!
       websockify --web /opt/novnc \
-        --auth-plugin ExpectOrigin --auth-source "$5" \
-        "127.0.0.1:$3" "127.0.0.1:$2" >>"$HOME/log/novnc-$1.log" 2>&1 &
+        --auth-plugin ExpectOrigin --auth-source "$4" \
+        --unix-target "$vncdir/$1.sock" \
+        "127.0.0.1:$2" >>"$HOME/log/novnc-$1.log" 2>&1 &
       web=$!
       echo "$vnc $web" >"/var/run/mt4/vnc-$1.pid"
       started=$(date +%s)
@@ -210,11 +251,19 @@ start_vnc() {
   ) &
 }
 case "${MT4_VNC:-off}" in
-  control) start_vnc control 5900 6080 "" "$MT4_VNC_ORIGIN_CONTROL" ;;
-  view) start_vnc view 5901 6081 "-viewonly -nosel" "$MT4_VNC_ORIGIN_VIEW" ;;
+  control)
+    vnc_password "$vncdir/control.password"
+    start_vnc control 6080 "" "$MT4_VNC_ORIGIN_CONTROL"
+    ;;
+  view)
+    vnc_password "$vncdir/view.password"
+    start_vnc view 6081 "-viewonly -nosel" "$MT4_VNC_ORIGIN_VIEW"
+    ;;
   both)
-    start_vnc control 5900 6080 "" "$MT4_VNC_ORIGIN_CONTROL"
-    start_vnc view 5901 6081 "-viewonly -nosel" "$MT4_VNC_ORIGIN_VIEW"
+    vnc_password "$vncdir/control.password"
+    vnc_password "$vncdir/view.password"
+    start_vnc control 6080 "" "$MT4_VNC_ORIGIN_CONTROL"
+    start_vnc view 6081 "-viewonly -nosel" "$MT4_VNC_ORIGIN_VIEW"
     ;;
 esac
 # vnc-end

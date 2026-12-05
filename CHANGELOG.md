@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+Hardening: the display and the viewers no longer depend on there being
+one user in the container. Xvfb starts with `-auth` and a cookie made at
+every start (`/home/trader/.Xauthority`, 0600), and `XAUTHORITY` is
+exported to every process that uses the display. x11vnc no longer runs
+with `-nopw` and no longer listens on TCP: it listens on a unix socket in
+a 0700 folder and requires a per-viewer password (`control.password`,
+`view.password`, 0600, new at every start), which noVNC asks for.
+websockify passes to the socket with `--unix-target`. The viewer ports
+and the Origin check are unchanged. `scripts/authcheck.py` proves in the
+built image that another uid is refused, and CI runs it. The README says
+who can reach what and where the password is.
+
 Hardening: everything under `/opt/mt4-runtime` is now owned by root and
 not writable by `trader` (0755 directories and scripts, 0644 other files).
 Root runs the entrypoint and the healthcheck, so the scripts it runs are
